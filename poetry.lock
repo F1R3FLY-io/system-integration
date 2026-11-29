@@ -1159,8 +1159,8 @@ dev = ["grpcio-tools (>=1.60.0)", "isort (>=5.12.0)", "mypy (>=1.7.0)", "mypy-pr
 [package.source]
 type = "git"
 url = "https://github.com/F1R3FLY-io/pyf1r3fly.git"
-reference = "f1f099f8f9de9633c7c0f64381c76817f462ca58"
-resolved_reference = "f1f099f8f9de9633c7c0f64381c76817f462ca58"
+reference = "4461d72cce9fcd10ff27293fe28a4fb1330d1ece"
+resolved_reference = "4461d72cce9fcd10ff27293fe28a4fb1330d1ece"
 
 [[package]]
 name = "pygments"
@@ -1680,4 +1680,4 @@ test = ["pytest", "websockets"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.10"
-content-hash = "7ad28d0bce1ffdda0245b41b69efff1d036eb6309b29af94a64e26c7870aff88"
+content-hash = "e5eb44b62f39d5cfbad3398c5dc3c786436bccc1e11c5d5a886c60aecd2d45f4"
