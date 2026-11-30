@@ -162,9 +162,9 @@ Priority for new tests should be based on attack surface and production risk.
 
 This plan is historical. The 6-test revival landed first, then an expansion phase added 13 more tests covering the H1–H5 / M1–M6 / B1 threat coverage gaps (19 total), each on its own heartbeat-off shard.
 
-The node now slashes only equivocation: every other offence is judged against the receiving node's own state, so the block is rejected and its sender keeps its stake. The 19 tests are consolidated into three on a shard configured as production runs it — heartbeat on, the shard's fault-tolerance threshold and epoch, four validators of distinct stake and an observer — asserting what the network must agree on: the same verdict on every node, a slash finalized everywhere, and finalized stake and committee identical across nodes. See [test_slash.md](../integration-tests/test/docs/test_slash.md).
+The node now slashes only equivocation: every other offence is judged against the receiving node's own state, so the block is rejected and its sender keeps its stake. The 19 tests are consolidated into four test functions (seven runs: one is parametrized over four shards) on a shard configured as production runs it — heartbeat on, the shard's fault-tolerance threshold and epoch, four validators of distinct stake and an observer — asserting what the network must agree on: the same verdict on every node, a slash finalized everywhere, and finalized stake and committee identical across nodes. See [test_slash.md](../integration-tests/test/docs/test_slash.md).
 
-- `integration-tests/test/tests/custom/test_slash.py` — the three tests
+- `integration-tests/test/tests/custom/test_slash.py` — the four test functions
 - `integration-tests/test/infra/p2p_client.py` — `NodeClient`, `p2p_protocol_client`, `generate_block_hash`, `slash_evidence`
 - `Node.p2p_address()` / `.tls_certificate()` / `.p2p_reply_host` — implemented by each provider
 - `integration-tests/test/infra/polling.py` — `wait_for_log_match`

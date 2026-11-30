@@ -107,6 +107,8 @@ def _decompress(content: bytes, length: int) -> bytes:
     its uncompressed length."""
     encoded, shift, offset = 0, 0, 0
     while True:
+        if offset >= len(content) or shift > 28:
+            raise ValueError("compressed content has no valid length prefix")
         byte = content[offset]
         offset += 1
         encoded |= (byte & 0x7F) << shift
@@ -189,6 +191,13 @@ class _TransportServer(TransportLayerServicer):
         content = bytes(data)
         if header.compressed:
             content = _decompress(content, header.contentLength)
+        elif len(content) != header.contentLength:
+            return TLResponse(
+                internalServerError=InternalServerError(
+                    error=f"stream carried {len(content)} bytes, "
+                    f"header says {header.contentLength}".encode()
+                )
+            )
         self._inbox.put(header.typeId, _decode(header.typeId, content))
         return TLResponse(ack=Ack(header=self._header))
 
@@ -209,6 +218,7 @@ class NodeClient:
         self._receive_timeout = receive_timeout
         self._inbox = _Inbox()
         self._identities: Dict[Tuple[str, int], Header] = {}
+        self._channels: Dict[Tuple[str, int], grpc.Channel] = {}
         self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
         port = self._server.add_secure_port(
             f"{reply_host}:0",
@@ -245,6 +255,9 @@ class NodeClient:
         return block
 
     def stop(self) -> None:
+        for channel in self._channels.values():
+            channel.close()
+        self._channels.clear()
         self._server.stop(0)
 
     def _send_packet(self, packet: Packet, peer: Node) -> None:
@@ -273,23 +286,26 @@ class NodeClient:
         return self._identities[address]
 
     def _send(self, protocol: Protocol, peer: Node) -> None:
-        host, port = peer.p2p_address()
-        credentials = grpc.ssl_channel_credentials(
-            root_certificates=peer.tls_certificate(),
-            private_key=self._key_pem,
-            certificate_chain=self._certificate_pem,
+        TransportLayerStub(self._channel_to(peer)).Send(
+            TLRequest(protocol=protocol), timeout=self._receive_timeout
         )
-        channel = grpc.secure_channel(
-            f"{host}:{port}",
-            credentials,
-            options=(("grpc.ssl_target_name_override", self._peer_node_id(peer).hex()),),
-        )
-        try:
-            TransportLayerStub(channel).Send(
-                TLRequest(protocol=protocol), timeout=self._receive_timeout
+
+    def _channel_to(self, peer: Node) -> grpc.Channel:
+        """One TLS channel per peer address, reused for every message to it."""
+        address = peer.p2p_address()
+        if address not in self._channels:
+            host, port = address
+            credentials = grpc.ssl_channel_credentials(
+                root_certificates=peer.tls_certificate(),
+                private_key=self._key_pem,
+                certificate_chain=self._certificate_pem,
             )
-        finally:
-            channel.close()
+            self._channels[address] = grpc.secure_channel(
+                f"{host}:{port}",
+                credentials,
+                options=(("grpc.ssl_target_name_override", self._peer_node_id(peer).hex()),),
+            )
+        return self._channels[address]
 
     @staticmethod
     def _peer_node_id(peer: Node) -> bytes:

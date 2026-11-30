@@ -25,7 +25,6 @@ from typing import Callable, Dict, Iterator, List, Optional, Sequence, Set, Tupl
 
 import pytest
 from f1r3fly import token_amount
-from f1r3fly.client import F1r3flyClientException
 from f1r3fly.crypto import PrivateKey, block_commitment, commitment_hash, gen_block_hash_from_block
 from f1r3fly.pb.CasperMessage_pb2 import BlockMessageProto as BlockMessage
 from f1r3fly.pb.CasperMessage_pb2 import JustificationProto as Justification
@@ -109,6 +108,29 @@ def _live_shard(
         shard.destroy()
 
 
+class _Paused:
+    """The nodes a test has paused. A test resumes only these, because
+    Docker refuses to unpause a container that is running."""
+
+    def __init__(self) -> None:
+        self._nodes: List[Node] = []
+
+    def pause(self, *nodes: Node) -> None:
+        for node in nodes:
+            if node not in self._nodes:
+                node.pause()
+                self._nodes.append(node)
+
+    def resume(self, *nodes: Node) -> None:
+        for node in nodes:
+            if node in self._nodes:
+                node.unpause()
+                self._nodes.remove(node)
+
+    def resume_all(self) -> None:
+        self.resume(*list(self._nodes))
+
+
 # ── Blocks ─────────────────────────────────────────────────────────────────
 
 
@@ -131,7 +153,16 @@ def _attacker_block(client: NodeClient, node: Node, identity, nodes: Sequence[No
     return _fetch(client, block_hash, node)
 
 
-def _silence(client: NodeClient, node: Node, identity, ro: Node, running, timeouts, min_seq=0):
+def _silence(
+    client: NodeClient,
+    paused: _Paused,
+    node: Node,
+    identity,
+    ro: Node,
+    running,
+    timeouts,
+    min_seq=0,
+):
     """Pause ``identity``'s node once it has a block at ``min_seq`` or above,
     and return its latest block once every running node holds it."""
 
@@ -145,7 +176,7 @@ def _silence(client: NodeClient, node: Node, identity, ro: Node, running, timeou
         interval=timeouts.poll_interval,
         description=f"{identity.name} at sequence number {min_seq}",
     )
-    node.pause()
+    paused.pause(node)
     time.sleep(timeouts.blocks(2))
     latest = poll_until(
         predicate=_latest,
@@ -226,11 +257,13 @@ def _slash_deploy(a: BlockMessage, b: BlockMessage, issuer) -> ProcessedSystemDe
     )
 
 
-def _equivocate(client: NodeClient, node: Node, identity, ro: Node, running, timeouts):
+def _equivocate(
+    client: NodeClient, paused: _Paused, node: Node, identity, ro: Node, running, timeouts
+):
     """Silence ``identity``'s node after its latest block and return that block
     and a sibling of it the validator signed: an equivocator that signs twice
     and goes quiet."""
-    latest = _silence(client, node, identity, ro, running, timeouts)
+    latest = _silence(client, paused, node, identity, ro, running, timeouts)
     sibling = _copy(latest)
     sibling.extraBytes = sibling.extraBytes + b"\x00"
     _seal(sibling, identity)
@@ -246,6 +279,21 @@ def _recorded(block_hash: bytes, verdict: str) -> re.Pattern:
     )
 
 
+def _processing(block_hash: bytes) -> re.Pattern:
+    """The line a node logs when it starts to validate ``block_hash``. A block
+    held for a missing dependency is not validated until the dependency
+    arrives."""
+    return re.compile(rf"Block {block_hash.hex()[:10]}\.\.\. processing started\.")
+
+
+def _assert_never_processed(nodes: Sequence[Node], block_hash: bytes) -> None:
+    pattern = _processing(block_hash)
+    for node in nodes:
+        assert not pattern.search(node.logs()), (
+            f"{node.name} validated {block_hash.hex()[:10]}, a block it should still hold"
+        )
+
+
 def _hash_mismatches(node: Node) -> float:
     """Blocks ``node`` refused on receipt because their hash did not match
     their content. The node records no log line for these."""
@@ -254,7 +302,8 @@ def _hash_mismatches(node: Node) -> float:
 
 def _held(node: Node) -> float:
     """Blocks ``node`` holds until a block they cite arrives. The node records
-    no log line for these."""
+    no log line for these. The gauge counts every held block, so a rise does
+    not identify one block: pair it with ``_processing`` for that block."""
     return metric_value(node, "block_ingest_held")
 
 
@@ -289,27 +338,37 @@ def _inject_counted(
 
 
 def _assert_never_finalized(nodes: Sequence[Node], block_hash: bytes) -> None:
+    """A node answers ``False`` for a block it does not hold; any error is a
+    failure, not an answer."""
     for node in nodes:
-        try:
-            info = node.get_block(block_hash.hex()).blockInfo
-        except F1r3flyClientException:
-            continue
-        assert not info.isFinalized, f"{node.name} finalized forged block {block_hash.hex()[:10]}"
+        assert not node.is_finalized(block_hash.hex()), (
+            f"{node.name} finalized forged block {block_hash.hex()[:10]}"
+        )
 
 
 # ── Finalized state ────────────────────────────────────────────────────────
 
+# Below the node's default max-blocks-limit (100), which clamps a height range.
+_HEIGHT_PAGE = 50
+
 
 def _finalized_slashes(client: NodeClient, ro: Node, since: int) -> Dict[Evidence, List[str]]:
     """Every slash in a block finalized above height ``since``, by the pair of
-    blocks its evidence names."""
+    blocks its evidence names. Reads every height up to the last finalized
+    block, in pages the node does not clamp, and fails if a height is
+    missing."""
     lfb = ro.last_finalized_block().blockInfo.blockNumber
     slashes: Dict[Evidence, List[str]] = {}
-    for info in ro.get_blocks(lfb - since + 20):
-        if info.blockNumber <= since or not ro.is_finalized(info.blockHash):
-            continue
-        for evidence in slash_evidence(_fetch(client, info.blockHash, ro)):
-            slashes.setdefault(evidence, []).append(info.blockHash)
+    for low in range(since + 1, lfb + 1, _HEIGHT_PAGE):
+        high = min(low + _HEIGHT_PAGE - 1, lfb)
+        infos = ro.get_blocks_by_heights(low, high)
+        missing = set(range(low, high + 1)) - {info.blockNumber for info in infos}
+        assert not missing, f"the observer served no block at heights {sorted(missing)}"
+        for info in infos:
+            if not ro.is_finalized(info.blockHash):
+                continue
+            for evidence in slash_evidence(_fetch(client, info.blockHash, ro)):
+                slashes.setdefault(evidence, []).append(info.blockHash)
     return slashes
 
 
@@ -430,6 +489,7 @@ class _Attack:
     v2_judges: List[Node]
     timeouts: object
     forged: List[bytes] = field(default_factory=list)
+    held: List[Tuple[bytes, List[Node]]] = field(default_factory=list)
     rejected_v1: Optional[bytes] = None
 
     def offence(self, name: str, block: BlockMessage, sender, verdict) -> bytes:
@@ -442,6 +502,7 @@ class _Attack:
         logging.info("offence %s: %s", name, block_hash.hex()[:10])
         if verdict is None:
             _inject_counted(self.client, block, judges, _held, "holding the block", self.timeouts)
+            self.held.append((block_hash, judges))
         else:
             _inject(self.client, block, judges, verdict(block_hash), self.timeouts)
         self.forged.append(block_hash)
@@ -642,6 +703,8 @@ def test_rejected_offences_do_not_punish(provider, timeouts, pair: str) -> None:
         )
         for block_hash in attack.forged:
             _assert_never_finalized(nodes, block_hash)
+        for block_hash, judges in attack.held:
+            _assert_never_processed(judges, block_hash)
         assert _finalized_slashes(client, ro, start) == {}
         _await_finalized_stake(ro, _GENESIS_BONDS, timeouts, "unchanged")
         _assert_committee_agreed(nodes, _GENESIS_BONDS, timeouts)
@@ -671,9 +734,10 @@ def test_equivocation_is_slashed_network_wide(provider, timeouts) -> None:
         v3, v4 = shard.node("validator3"), shard.node("validator4")
         ro = shard.readonly
         start = ro.last_finalized_block().blockInfo.blockNumber
+        paused = _Paused()
         try:
             running = [v2, v3, v4, ro, shard.boot]
-            latest = _silence(client, v1, VALIDATOR1_ID, ro, running, timeouts, min_seq=2)
+            latest = _silence(client, paused, v1, VALIDATOR1_ID, ro, running, timeouts, min_seq=2)
             earlier = _fetch(client, _own_justification(latest).latestBlockHash.hex(), ro)
             assert earlier.sender == latest.sender and earlier.seqNum == latest.seqNum - 1
             sibling1 = _copy(earlier)
@@ -696,12 +760,15 @@ def test_equivocation_is_slashed_network_wide(provider, timeouts) -> None:
             )
 
             running = [v3, v4, ro, shard.boot]
-            latest2, sibling2 = _equivocate(client, v2, VALIDATOR2_ID, ro, running, timeouts)
+            latest2, sibling2 = _equivocate(
+                client, paused, v2, VALIDATOR2_ID, ro, running, timeouts
+            )
             child = _next_block(sibling2, VALIDATOR2_ID)
-            _seal(child, VALIDATOR2_ID)
+            child_hash = _seal(child, VALIDATOR2_ID)
             _inject_counted(
                 client, child, [v3], _held, "holding a block whose parent it lacks", timeouts
             )
+            _assert_never_processed([v3], child_hash)
             _inject(
                 client,
                 sibling2,
@@ -709,6 +776,9 @@ def test_equivocation_is_slashed_network_wide(provider, timeouts) -> None:
                 _recorded(sibling2.blockHash, "AdmissibleEquivocation"),
                 timeouts,
             )
+            # Only the test sent the child, so v3 validates it now only if it
+            # held the child until the sibling arrived.
+            wait_for_log_match(v3, _processing(child_hash), timeouts.command)
             stake[VALIDATOR2_ID.public_hex] = 0
             _assert_slashed_once_everywhere(
                 client,
@@ -723,7 +793,7 @@ def test_equivocation_is_slashed_network_wide(provider, timeouts) -> None:
             _assert_validators_live([(v3, VALIDATOR3_ID), (v4, VALIDATOR4_ID)], running, timeouts)
 
             running = [v4, ro, shard.boot]
-            t3 = _silence(client, v3, VALIDATOR3_ID, ro, running, timeouts)
+            t3 = _silence(client, paused, v3, VALIDATOR3_ID, ro, running, timeouts)
             again = _next_block(t3, VALIDATOR3_ID)
             again.body.systemDeploys.append(_slash_deploy(earlier, sibling1, VALIDATOR3_ID))
             again_hash = _seal(again, VALIDATOR3_ID)
@@ -744,8 +814,7 @@ def test_equivocation_is_slashed_network_wide(provider, timeouts) -> None:
             _await_finalized_stake(ro, stake, timeouts, "unchanged by the second slash")
             _assert_validators_live([(v4, VALIDATOR4_ID)], running, timeouts)
         finally:
-            v1.unpause()
-            v2.unpause()
+            paused.resume_all()
 
 
 def _child_by(client: NodeClient, node: Node, identity, parent: bytes) -> Optional[str]:
@@ -792,25 +861,23 @@ def test_twins_are_judged_alike_whichever_arrives_first(provider, timeouts) -> N
         )
         lfb = ro.last_finalized_block().blockInfo.blockHash
         wait_for_block_visible(double, lfb, timeouts.finalization * 3)
-        everyone = [v1, double, v2, v3, v4, ro, boot]
         equivocation = "IgnorableEquivocation|AdmissibleEquivocation"
+        paused = _Paused()
         try:
-            for node in (double, v2, v3, v4, ro, boot):
-                node.pause()
+            paused.pause(double, v2, v3, v4, ro, boot)
             v1.deploy_string(_HELLO, VALIDATOR1_ID.private_key())
             proposed = _fetch(client, v1.propose(), v1)
-            v1.pause()
-            double.unpause()
+            paused.pause(v1)
+            paused.resume(double)
             double.deploy_string(_HELLO, VALIDATOR1_ID.private_key())
             twin = _fetch(client, double.propose(), double)
-            double.pause()
+            paused.pause(double)
             assert twin.seqNum == proposed.seqNum, (
                 f"v1's second node proposed at sequence number {twin.seqNum}, not "
                 f"{proposed.seqNum}: it held v1's block before proposing"
             )
 
-            for node in (v2, v3):
-                node.unpause()
+            paused.resume(v2, v3)
             for node in (v2, v3):
                 client.send_block(proposed, node)
             for node in (v2, v3):
@@ -823,13 +890,11 @@ def test_twins_are_judged_alike_whichever_arrives_first(provider, timeouts) -> N
             )
             _inject(client, twin, [v3], _recorded(twin.blockHash, equivocation), timeouts)
 
-            for node in (v2, v3):
-                node.pause()
-            v4.unpause()
+            paused.pause(v2, v3)
+            paused.resume(v4)
             client.send_block(twin, v4)
             wait_for_block_visible(v4, twin.blockHash.hex(), timeouts.finalization)
-            for node in (v2, v3, ro, boot):
-                node.unpause()
+            paused.resume(v2, v3, ro, boot)
             wait_for_log_match(
                 v4, _recorded(proposed.blockHash, equivocation), timeouts.finalization * 3
             )
@@ -858,8 +923,7 @@ def test_twins_are_judged_alike_whichever_arrives_first(provider, timeouts) -> N
                 timeouts,
             )
         finally:
-            for node in everyone:
-                node.unpause()
+            paused.resume_all()
 
 
 @pytest.mark.timeout(2400)
@@ -873,11 +937,12 @@ def test_uneven_proposing_is_not_punished(provider, timeouts) -> None:
         ro, nodes = shard.readonly, shard.all_nodes
         start = ro.last_finalized_block().blockInfo.blockNumber
         running = [v1, v3, v4, ro, shard.boot]
-        v2.pause()
+        paused = _Paused()
+        paused.pause(v2)
         try:
             assert_chain_advances(running, start + 40, timeouts.blocks(60), label="v2 silent")
         finally:
-            v2.unpause()
+            paused.resume_all()
         _assert_validators_live([(v2, VALIDATOR2_ID)], nodes, timeouts)
         assert _finalized_slashes(client, ro, start) == {}
         _await_finalized_stake(ro, _GENESIS_BONDS, timeouts, "unchanged")
