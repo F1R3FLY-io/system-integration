@@ -25,7 +25,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from eth_hash.auto import keccak
-from f1r3fly.crypto import commitment_hash
+from f1r3fly import crypto
 from f1r3fly.pb import CasperMessage_pb2
 from f1r3fly.pb.CasperMessage_pb2 import BlockMessageProto as BlockMessage
 from f1r3fly.pb.CasperMessage_pb2 import BlockRequestProto as BlockRequest
@@ -337,8 +337,8 @@ def slash_evidence(block: BlockMessage) -> List[Tuple[bytes, bytes]]:
     at one sequence number, in the order the slash carries them."""
     return [
         (
-            commitment_hash(deploy.systemDeploy.slashSystemDeploy.first),
-            commitment_hash(deploy.systemDeploy.slashSystemDeploy.second),
+            crypto.commitment_hash(deploy.systemDeploy.slashSystemDeploy.first),
+            crypto.commitment_hash(deploy.systemDeploy.slashSystemDeploy.second),
         )
         for deploy in block.body.systemDeploys
         if deploy.systemDeploy.WhichOneof("systemDeploy") == "slashSystemDeploy"

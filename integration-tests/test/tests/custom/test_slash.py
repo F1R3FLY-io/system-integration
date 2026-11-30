@@ -24,8 +24,8 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 import pytest
-from f1r3fly import token_amount
-from f1r3fly.crypto import PrivateKey, block_commitment, commitment_hash, gen_block_hash_from_block
+from f1r3fly import crypto, token_amount
+from f1r3fly.crypto import PrivateKey, gen_block_hash_from_block
 from f1r3fly.pb.CasperMessage_pb2 import BlockMessageProto as BlockMessage
 from f1r3fly.pb.CasperMessage_pb2 import JustificationProto as Justification
 from f1r3fly.pb.CasperMessage_pb2 import (
@@ -33,6 +33,7 @@ from f1r3fly.pb.CasperMessage_pb2 import (
     SlashSystemDeployDataProto,
     SystemDeployDataProto,
 )
+from f1r3fly.pb.routing_pb2 import Header
 from f1r3fly.util import create_deploy_data
 
 from ...infra.assertions import (
@@ -86,6 +87,13 @@ def _live_shard(
     """
     if isinstance(provider, DockerProvider) and sys.platform != "linux":
         pytest.skip("Docker containers reach the test process only with native Linux networking")
+    if (
+        not hasattr(crypto, "block_commitment")
+        or not hasattr(crypto, "commitment_hash")
+        or "chainId" not in Header.DESCRIPTOR.fields_by_name
+        or not {"first", "second"} <= SlashSystemDeployDataProto.DESCRIPTOR.fields_by_name.keys()
+    ):
+        pytest.fail("The slashing suite requires a pyf1r3fly build with signed block commitments")
     config = ShardConfig(
         bonds=_BONDS,
         heartbeat=True,
@@ -245,7 +253,9 @@ def _evidence(a: BlockMessage, b: BlockMessage) -> Evidence:
 def _slash_deploy(a: BlockMessage, b: BlockMessage, issuer) -> ProcessedSystemDeployProto:
     """A slash whose evidence is the commitments of ``a`` and ``b``, ordered by
     the hash each commits to."""
-    first, second = sorted((block_commitment(a), block_commitment(b)), key=commitment_hash)
+    first, second = sorted(
+        (crypto.block_commitment(a), crypto.block_commitment(b)), key=crypto.commitment_hash
+    )
     return ProcessedSystemDeployProto(
         systemDeploy=SystemDeployDataProto(
             slashSystemDeploy=SlashSystemDeployDataProto(
