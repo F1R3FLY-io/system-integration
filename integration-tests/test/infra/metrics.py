@@ -210,6 +210,27 @@ def scrape_metrics(node) -> Dict[str, float]:
     return result
 
 
+_SAMPLE = re.compile(r"^([A-Za-z_:][\w:]*)(?:\{([^}]*)\})?\s+(\S+)$")
+_LABEL = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
+
+
+def metric_value(node, name: str, labels: Optional[Dict[str, str]] = None) -> float:
+    """The sum of every sample of counter or gauge ``name`` on ``node`` whose
+    labels include ``labels``. The exporter omits a metric until it is first
+    recorded, so an absent metric reads as zero."""
+    resp = node.http_get("/metrics", timeout=10)
+    wanted = labels or {}
+    total = 0.0
+    for line in resp.text.splitlines():
+        match = _SAMPLE.match(line)
+        if match is None or match.group(1) not in (name, f"{name}_total"):
+            continue
+        sample_labels = dict(_LABEL.findall(match.group(2) or ""))
+        if all(sample_labels.get(key) == value for key, value in wanted.items()):
+            total += float(match.group(3))
+    return total
+
+
 def scrape_gauges(node, names: List[str]) -> Dict[str, float]:
     """Current values of the named gauges from a node's /metrics, labels summed.
 
@@ -582,7 +603,10 @@ class DeployRecord:
     @property
     def first_attempt_time(self) -> float:
         """When the client first tried to submit this deploy."""
-        return self.submit_time if self.refusals == 0 else self.first_attempt
+        if self.refusals == 0:
+            return self.submit_time
+        assert self.first_attempt is not None
+        return self.first_attempt
 
 
 @dataclasses.dataclass
