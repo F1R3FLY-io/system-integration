@@ -137,6 +137,10 @@ class TimeoutConfig:
     # ~quarantine-length + epoch-length blocks by construction (not contention),
     # so they need a budget larger than a single finalization. Used unscaled.
     epoch_transition: int = 90
+    # Budget per block for waits counted in blocks, such as a quarantine
+    # elapsing. About twice the ~5 s a block takes on a lightly loaded
+    # short-epoch shard.
+    block_interval: float = 10.0
     poll_interval: float = 2.0
     scale: float = 1.0
 

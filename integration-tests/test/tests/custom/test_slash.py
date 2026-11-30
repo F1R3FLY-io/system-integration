@@ -91,7 +91,8 @@ def _live_shard(
         not hasattr(crypto, "block_commitment")
         or not hasattr(crypto, "commitment_hash")
         or "chainId" not in Header.DESCRIPTOR.fields_by_name
-        or not {"first", "second"} <= SlashSystemDeployDataProto.DESCRIPTOR.fields_by_name.keys()
+        or not {"first", "second"}
+        <= set(SlashSystemDeployDataProto.DESCRIPTOR.fields_by_name.keys())
     ):
         pytest.fail("The slashing suite requires a pyf1r3fly build with signed block commitments")
     config = ShardConfig(
@@ -137,6 +138,9 @@ class _Paused:
 
     def resume_all(self) -> None:
         self.resume(*list(self._nodes))
+
+    def __contains__(self, node: object) -> bool:
+        return node in self._nodes
 
 
 # ── Blocks ─────────────────────────────────────────────────────────────────
@@ -493,6 +497,9 @@ class _Attack:
 
     client: NodeClient
     ro: Node
+    v1: Node
+    nodes: List[Node]
+    paused: _Paused
     t1: BlockMessage
     t2: BlockMessage
     v1_judges: List[Node]
@@ -506,9 +513,10 @@ class _Attack:
         """Seal ``block`` as ``sender`` and send it to the sender's judges.
         ``verdict`` maps the block's hash to the log line each judge records,
         or is ``None`` for a block each judge holds until a block it cites
-        arrives."""
+        arrives. A judge the test has paused does not take part."""
         block_hash = _seal(block, sender)
         judges = self.v1_judges if sender is VALIDATOR1_ID else self.v2_judges
+        judges = [node for node in judges if node not in self.paused]
         logging.info("offence %s: %s", name, block_hash.hex()[:10])
         if verdict is None:
             _inject_counted(self.client, block, judges, _held, "holding the block", self.timeouts)
@@ -595,10 +603,33 @@ def _badly_signed_evidence(attack: _Attack) -> None:
 
 
 def _bonds_field(attack: _Attack) -> None:
-    block = _next_block(attack.t1, VALIDATOR1_ID)
+    """A real block v1 proposes, with its bonds field changed.
+
+    The node checks a block's bonds only after it replays the block's deploys
+    (block summary, then checkpoint, then bonds cache). A block whose state
+    hashes the test copied fails replay first, as ``InvalidTransaction``. So
+    v1 proposes a real block while every peer is paused, and the test changes
+    only the bonds field: replay passes, and the bonds check rejects it.
+
+    v1 stays paused for the rest of the test, so its real block reaches no
+    node. That block and the forged one share a sequence number, so a node
+    that received both would see an equivocation."""
+    others = [node for node in attack.nodes if node is not attack.v1]
+    attack.paused.pause(*others)
+    attack.v1.deploy_string(_HELLO, VALIDATOR1_ID.private_key())
+    real = _fetch(attack.client, attack.v1.propose(), attack.v1)
+    attack.paused.pause(attack.v1)
+    attack.paused.resume(*others)
+    assert real.seqNum == attack.t1.seqNum + 1, (
+        f"v1 proposed at sequence number {real.seqNum}, not {attack.t1.seqNum + 1}"
+    )
+    block = _copy(real)
+    halved = 0
     for bond in block.body.state.bonds:
         if bond.validator.hex() == VALIDATOR1_ID.public_hex:
             bond.stake = token_amount.encode(token_amount.decode(bond.stake) // 2)
+            halved += 1
+    assert halved == 1, "v1's real block carries no bond for v1 to change"
     attack.offence("bonds field", block, VALIDATOR1_ID, lambda h: _recorded(h, "InvalidBondsCache"))
 
 
@@ -691,34 +722,42 @@ def test_rejected_offences_do_not_punish(provider, timeouts, pair: str) -> None:
         v3, v4 = shard.node("validator3"), shard.node("validator4")
         ro, nodes = shard.readonly, shard.all_nodes
         start = ro.last_finalized_block().blockInfo.blockNumber
+        paused = _Paused()
+        try:
+            _attacker_block(client, v1, VALIDATOR1_ID, nodes, timeouts)
+            attack = _Attack(
+                client=client,
+                ro=ro,
+                v1=v1,
+                nodes=nodes,
+                paused=paused,
+                t1=_attacker_block(client, v1, VALIDATOR1_ID, nodes, timeouts),
+                t2=_attacker_block(client, v2, VALIDATOR2_ID, nodes, timeouts),
+                v1_judges=[v2, v3, v4, ro],
+                v2_judges=[v1, v3, v4, ro],
+                timeouts=timeouts,
+            )
+            for offence in _OFFENCE_PAIRS[pair]:
+                offence(attack)
 
-        _attacker_block(client, v1, VALIDATOR1_ID, nodes, timeouts)
-        attack = _Attack(
-            client=client,
-            ro=ro,
-            t1=_attacker_block(client, v1, VALIDATOR1_ID, nodes, timeouts),
-            t2=_attacker_block(client, v2, VALIDATOR2_ID, nodes, timeouts),
-            v1_judges=[v2, v3, v4, ro],
-            v2_judges=[v1, v3, v4, ro],
-            timeouts=timeouts,
-        )
-        for offence in _OFFENCE_PAIRS[pair]:
-            offence(attack)
-
-        assert_chain_advances(
-            nodes,
-            ro.last_finalized_block().blockInfo.blockNumber + 5,
-            timeouts.blocks(30),
-            label="after the offences",
-        )
-        for block_hash in attack.forged:
-            _assert_never_finalized(nodes, block_hash)
-        for block_hash, judges in attack.held:
-            _assert_never_processed(judges, block_hash)
-        assert _finalized_slashes(client, ro, start) == {}
-        _await_finalized_stake(ro, _GENESIS_BONDS, timeouts, "unchanged")
-        _assert_committee_agreed(nodes, _GENESIS_BONDS, timeouts)
-        _assert_validators_live([(v3, VALIDATOR3_ID), (v4, VALIDATOR4_ID)], nodes, timeouts)
+            # An offence can leave its sender paused; check the nodes still running.
+            running = [node for node in nodes if node not in paused]
+            assert_chain_advances(
+                running,
+                ro.last_finalized_block().blockInfo.blockNumber + 5,
+                timeouts.blocks(30),
+                label="after the offences",
+            )
+            for block_hash in attack.forged:
+                _assert_never_finalized(running, block_hash)
+            for block_hash, judges in attack.held:
+                _assert_never_processed(judges, block_hash)
+            assert _finalized_slashes(client, ro, start) == {}
+            _await_finalized_stake(ro, _GENESIS_BONDS, timeouts, "unchanged")
+            _assert_committee_agreed(running, _GENESIS_BONDS, timeouts)
+            _assert_validators_live([(v3, VALIDATOR3_ID), (v4, VALIDATOR4_ID)], running, timeouts)
+        finally:
+            paused.resume_all()
 
 
 @pytest.mark.timeout(2400)
