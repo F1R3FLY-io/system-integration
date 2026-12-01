@@ -11,7 +11,7 @@ not a ``docker.Container``.
 from __future__ import annotations
 
 import logging
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 from f1r3fly.client import F1r3flyClient
 from f1r3fly.const import DEFAULT_PHLO_LIMIT, DEFAULT_PHLO_PRICE
@@ -113,6 +113,16 @@ class Node:
         (subprocess sessions). ``None`` otherwise. Its parent is the run's
         session directory."""
         return getattr(self._handle, "data_dir", None)
+
+    def p2p_address(self) -> Tuple[str, int]:
+        return self._handle.p2p_address()
+
+    def tls_certificate(self) -> bytes:
+        return self._handle.tls_certificate()
+
+    @property
+    def p2p_reply_host(self) -> str:
+        return self._handle.p2p_reply_host
 
     # ── HTTP API helpers ──
 
@@ -219,6 +229,14 @@ class Node:
     def send_deploy(self, deploy_proto) -> str:
         """Submit a pre-built DeployDataProto. Returns deploy ID (signature hex)."""
         return self._external_client().send_deploy(deploy_proto)
+
+    def submit_deploy_raw(self, deploy_proto):
+        """Submit a pre-built DeployDataProto and return the node's own
+        ``DeployResponse``. ``send_deploy`` returns the deploy id both when the
+        node admits the deploy and when it answers "Deploy already known", so a
+        test that counts admissions needs the reply itself."""
+        client = self._external_client()
+        return client._deploy_stub.doDeploy(deploy_proto, timeout=client.timeout)
 
     def deploy_string(
         self,

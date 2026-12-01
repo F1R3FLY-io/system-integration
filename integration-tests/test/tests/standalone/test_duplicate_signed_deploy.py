@@ -11,7 +11,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import pytest
-from f1r3fly.client import F1r3flyClientException
 from f1r3fly.util import create_deploy_data
 
 from ...infra.config import NodeConfig
@@ -47,22 +46,21 @@ def test_duplicate_signed_deploy_race(provider, timeouts) -> None:
         )
         expected_id = deploy.sig.hex()
 
+        # The node's own replies, not send_deploy: the SDK returns the deploy id
+        # for "Deploy already known" too, which would count every duplicate as
+        # an acceptance.
         accepted = []
         rejected = []
         with ThreadPoolExecutor(max_workers=32) as executor:
-            futures = [executor.submit(node.send_deploy, deploy) for _ in range(32)]
+            futures = [executor.submit(node.submit_deploy_raw, deploy) for _ in range(32)]
             for future in as_completed(futures):
-                try:
-                    accepted.append(future.result())
-                except F1r3flyClientException as exc:
-                    rejected.append(str(exc))
+                response = future.result()
+                if response.WhichOneof("message") == "result":
+                    accepted.append(response.result)
+                else:
+                    rejected.append("\n".join(response.error.messages))
 
-        # Only the COUNT is a server-side fact: send_deploy returns the signature of
-        # the request it sent, so every accepted entry equals expected_id by
-        # construction. Check both anyway — the equality documents which deploy id
-        # the surviving submission carries.
         assert len(accepted) == 1, f"expected exactly one acceptance, got {accepted}"
-        assert accepted == [expected_id]
         assert len(rejected) == 31, f"expected 31 duplicate rejections, got {len(rejected)}"
         assert all(
             "duplicate" in message.lower() or "already known" in message.lower()

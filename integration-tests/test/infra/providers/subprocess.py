@@ -43,6 +43,7 @@ from ..config import (
     resolve_deploy_queue_binary,
     resolve_node_binary,
 )
+from ..first_use import confirm_fresh_validators, first_use_enabled, register_fresh_shard
 from ..genesis import write_wallets
 from ..keys import BOOTSTRAP_NODE_ID
 from ..ports import PortAllocator
@@ -90,13 +91,14 @@ def _cpu_affinity_prefix(cpus: Optional[AbstractSet[int]]) -> List[str]:
     """
     if cpus is None:
         return []
-    if not hasattr(os, "sched_getaffinity"):
+    get_affinity = getattr(os, "sched_getaffinity", None)
+    if get_affinity is None:
         raise RuntimeError(
             "per-node CPU pinning needs Linux: this platform has no os.sched_getaffinity"
         )
     if shutil.which("taskset") is None:
         raise RuntimeError("per-node CPU pinning needs taskset (util-linux) on PATH")
-    allowed = os.sched_getaffinity(0)
+    allowed = get_affinity(0)
     if not cpus or not set(cpus) <= allowed:
         raise ValueError(
             f"cpus {sorted(cpus)} must be a non-empty subset of the CPUs this "
@@ -135,6 +137,7 @@ class SubprocessNodeHandle:
         log_fh,
         spawn_args: List[str],
         spawn_env: dict,
+        tls_certificate_path: Optional[Path] = None,
         identity: Optional[ValidatorIdentity] = None,
         volume_name: Optional[str] = None,
         use_shard_conf: bool = False,
@@ -143,6 +146,7 @@ class SubprocessNodeHandle:
         self._ports = ports
         self._role = role
         self._data_dir = data_dir
+        self._tls_certificate_path = tls_certificate_path
         self._log_path = log_path
         self._proc = proc
         # Hold the open file handle so logs() can read it via the path; we
@@ -180,6 +184,18 @@ class SubprocessNodeHandle:
         # network_name (e.g. add_node) still get something deterministic.
         return f"subprocess-{self._data_dir.parent.name}"
 
+    def p2p_address(self) -> Tuple[str, int]:
+        return ("127.0.0.1", self._ports.protocol)
+
+    def tls_certificate(self) -> bytes:
+        if self._tls_certificate_path is None:
+            raise NotImplementedError("Deploy queues have no node P2P certificate")
+        return self._tls_certificate_path.read_bytes()
+
+    @property
+    def p2p_reply_host(self) -> str:
+        return "127.0.0.1"
+
     @property
     def role(self) -> NodeRole:
         return self._role
@@ -187,6 +203,12 @@ class SubprocessNodeHandle:
     @property
     def identity(self) -> Optional[ValidatorIdentity]:
         return self._identity
+
+    def write_first_use(self, filename: str, content: str) -> None:
+        target = self.data_dir / filename
+        temporary = target.with_suffix(".tmp")
+        temporary.write_text(content, encoding="ascii")
+        temporary.replace(target)
 
     @property
     def data_dir(self) -> Path:
@@ -539,7 +561,7 @@ class SubprocessProvider:
         ports the node listens on instead of those in ``ports``: a deploy
         queue serves those of ``ports``."""
         data_dir = self._session_root / role_key
-        data_dir.mkdir(parents=True, exist_ok=True)
+        data_dir.mkdir(parents=True, exist_ok=not first_use_enabled())
         log_path = self._session_root / f"{role_key}.log"
         listen = client_ports or ports
 
@@ -602,8 +624,15 @@ class SubprocessProvider:
             log_fh=log_fh,
             spawn_args=cmd,
             spawn_env=env,
+            tls_certificate_path=self._tls_certificate_path(cert_subdir, data_dir),
             identity=identity,
         )
+
+    def _tls_certificate_path(self, cert_subdir: Optional[str], data_dir: Path) -> Path:
+        # Without a shipped keypair the node generates one in its data dir.
+        if cert_subdir is None:
+            return data_dir / "node.certificate.pem"
+        return Path(self._paths.certs_dir) / cert_subdir / "node.certificate.pem"
 
     def _deploy_queue_binary(self) -> Path:
         binary = Path(resolve_deploy_queue_binary(self._paths.repo_root))
@@ -806,6 +835,7 @@ class SubprocessProvider:
                 )
             )
 
+        register_fresh_shard(handles)
         # ── Wait for all to reach Running ──
         if wait_running:
             archive_dir = self._archive_dir / f"shard{self._shard_counter}"
@@ -814,6 +844,7 @@ class SubprocessProvider:
             ]
             try:
                 wait_for_handles_or_archive(handles, archive_dir, self._timeouts.node_startup)
+                confirm_fresh_validators(boot_handle, handles[1:])
                 wait_for_deploy_queues(
                     [f"http://{q.grpc_host}:{q.ports.http}/queue/status" for q in queues],
                     self._timeouts.node_startup,
@@ -1165,6 +1196,7 @@ class SubprocessProvider:
             log_fh=log_fh,
             spawn_args=cmd,
             spawn_env=env,
+            tls_certificate_path=self._tls_certificate_path(cert_subdir, data_dir),
             volume_name=volume_name,
             use_shard_conf=use_shard_conf,
         )
@@ -1238,14 +1270,18 @@ class SubprocessProvider:
             identity=identity,
         )
 
+        self._active_handles.append(handle)
+        signers = getattr(bootstrap_handle, "fresh_shard_signers", None)
+        if signers is not None:
+            signers.register(handle)
+
         if wait_running:
             wait_for_handles_or_archive(
                 [handle],
                 self._archive_dir,
                 self._timeouts.node_startup,
             )
-
-        self._active_handles.append(handle)
+            confirm_fresh_validators(bootstrap_handle, [handle])
         return handle
 
     def remove_node(self, handle: SubprocessNodeHandle) -> None:
@@ -1495,11 +1531,11 @@ class SubprocessProvider:
                     role_dir,
                 )
                 continue
-            # Without the original Popen, ports and identity are recovered
-            # from the node's command line.
+            # Without the original Popen, recover ports, identity and the
+            # certificate location from the node's command line.
             cmdline = _process_cmdline(pid)
             ports = _ports_from_cmdline(cmdline) if cmdline else None
-            if ports is None:
+            if cmdline is None or ports is None:
                 logger.warning(
                     "adopt_session: couldn't recover ports for pid %d; skipping",
                     pid,
@@ -1516,6 +1552,7 @@ class SubprocessProvider:
                 data_dir=role_dir,
                 log_path=log_path,
                 pid=pid,
+                tls_certificate_path=_tls_certificate_path_from_cmdline(cmdline, role_dir),
                 identity=_identity_from_cmdline(cmdline, role_key),
             )
             handles.append(handle)
@@ -1612,8 +1649,17 @@ def _process_cmdline(pid: int) -> Optional[str]:
         )
     except (subprocess.TimeoutExpired, FileNotFoundError):
         return None
-    cmdline = (result.stdout or "").strip()
-    return cmdline or None
+    return (result.stdout or "").strip() or None
+
+
+_TLS_CERTIFICATE_FLAG_RX = re.compile(r"--tls-certificate-path[=\s]+(\S+)")
+
+
+def _tls_certificate_path_from_cmdline(cmdline: str, data_dir: Path) -> Path:
+    match = _TLS_CERTIFICATE_FLAG_RX.search(cmdline)
+    if match is None:
+        return data_dir / "node.certificate.pem"
+    return Path(match.group(1))
 
 
 def _identity_from_cmdline(cmdline: str, name: str) -> Optional[ValidatorIdentity]:
@@ -1688,6 +1734,7 @@ class _AdoptedHandle(SubprocessNodeHandle):
         data_dir: Path,
         log_path: Path,
         pid: int,
+        tls_certificate_path: Path,
         identity: Optional[ValidatorIdentity],
     ) -> None:
         # Bypass parent __init__ — we don't have a Popen.
@@ -1695,6 +1742,7 @@ class _AdoptedHandle(SubprocessNodeHandle):
         self._ports = ports
         self._role = role
         self._data_dir = data_dir
+        self._tls_certificate_path = tls_certificate_path
         self._log_path = log_path
         self._proc = None  # not a Popen
         self._log_fh = None
