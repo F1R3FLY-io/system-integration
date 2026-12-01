@@ -266,6 +266,29 @@ write_files:
         done
       }
 
+      # Docker bridge ingress. The stock OCI Ubuntu image ends its iptables
+      # INPUT chain with a REJECT rule that allows only SSH. A container that
+      # dials the host at its network's gateway passes through INPUT, so the
+      # rule rejects it. The test_slash.py P2P client listens on the shard
+      # network's gateway, and each node dials it back there to answer a
+      # handshake: on the docker legs of f1r3node-rust CI run 46716485999 all
+      # 7 cases failed with "did not deliver a handshake response". Accept
+      # input from the Docker bridge interfaces only: docker0 and the
+      # user-defined networks (br-*). Only containers on this VM send on those
+      # interfaces. The rule is not saved, so it lasts only for this VM.
+      # A failure is logged, not fatal: only the docker legs of test_slash.py
+      # need the rule, and they fail with the handshake error without it.
+      if command -v iptables >/dev/null 2>&1; then
+        for bridge in docker0 br-+; do
+          iptables -C INPUT -i "$bridge" -j ACCEPT 2>/dev/null ||
+            iptables -I INPUT 1 -i "$bridge" -j ACCEPT ||
+            log "WARN: could not accept INPUT from $bridge"
+        done
+        log "Docker bridge ingress: $(iptables -S INPUT 2>&1 | tr '\n' ';')"
+      else
+        log "WARN: iptables not found; Docker bridge ingress unchanged"
+      fi
+
       log "=== Configure runner as ephemeral, repo-scoped ==="
       # No --disableupdate: if the baked image's runner version gets
       # deprecated by GitHub before the image is replaced, the runner

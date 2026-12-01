@@ -8,7 +8,7 @@ Only equivocation is slashable: two blocks one key signed at one sequence number
 
 Each test checks the outcome the way the network must agree on it: every receiving node reaches the verdict, a slash finalizes on every node, finalized stake and the committee are identical everywhere, and the chain keeps finalizing.
 
-Runs under the subprocess and Docker providers. Under Docker the nodes reply to the client through the network gateway, which works only with native Linux networking, so the suite skips on other hosts there.
+Runs under the subprocess and Docker providers. Under Docker the nodes reply to the client through the network gateway, which works only with native Linux networking, so the suite skips on other hosts there. The host must also accept input from the Docker bridge interfaces. A firewall that rejects it (the stock OCI Ubuntu image does) makes every case fail with "did not deliver a handshake response". The OCI runners accept that input (`ci/oci-runners/cloud-init-runner.yml.tmpl`), and `slash-docker.yml` runs the suite under Docker on a GitHub-hosted Linux runner.
 
 ## Tests (7)
 

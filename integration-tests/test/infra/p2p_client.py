@@ -308,7 +308,15 @@ class NodeClient:
                     self._receive_timeout,
                 )
             except TimeoutError as e:
-                raise P2PTimeoutError("a handshake response", peer) from e
+                # The node answers by dialing this client back. A host
+                # firewall that rejects input from the node's network (for
+                # example, a Docker bridge) blocks that dial silently.
+                reply = f"{self._sender.host.decode()}:{self._sender.tcp_port}"
+                raise P2PTimeoutError(
+                    f"a handshake response (the node dials it back to {reply}; check "
+                    f"that the host accepts input from the node's network)",
+                    peer,
+                ) from e
             assert isinstance(response, Header)
             self._identities[address] = response
         return self._identities[address]
