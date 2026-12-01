@@ -25,11 +25,6 @@ from ...infra.shard import Shard
 pytestmark = [pytest.mark.protocol_version(7), pytest.mark.xdist_group("protocol7")]
 
 
-# On f1r3node-rust PR #1118 the observer's block-report pre-cache replays a
-# protocol 7 block as a legacy block and logs "Unable to consume results of
-# system deploy" (reporting_casper.rs). Consensus and finalized state are not
-# affected; the finding is reported on SI PR #213.
-@pytest.mark.allow_forbidden_patterns("UnableToConsumeSystemDeploy")
 def test_protocol7_deploy_finalizes_in_a_v6_block(provider, timeouts) -> None:
     """A deploy's block finalizes on every node, and the deploy's effect
     reaches the finalized state. The block's header names protocol 7, its

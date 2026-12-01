@@ -19,7 +19,8 @@ A session at protocol 7 (`--protocol-version 7`), so the nodes start from per-se
 Observed on f1r3node-rust PR #1118 (`b13ed0f55`):
 - A protocol 7 block's state hashes do not include its own deploys. The block that carries the deploy has equal pre- and post-state hashes and reports the deploy's `cost` as 0; the deploy's effect appears in the state of a block about eight heights later. The test therefore polls the finalized state, not the state at the deploy's block.
 - The deploy's finalization status can stay `Pending` after its block finalizes. The test waits for the block, not for the status.
-- The observer's block-report pre-cache replays a protocol 7 block as a legacy block and logs "Unable to consume results of system deploy". The test allows that log pattern (`UnableToConsumeSystemDeploy`) and nothing else.
+
+The test allows no forbidden log pattern. Before f1r3node-rust `aa6ded419`, the observer's block-report pre-cache replayed a protocol 7 block as a legacy block and logged "Unable to consume results of system deploy" (`UnableToConsumeSystemDeploy`); from that commit the node reports a protocol 7 block as unavailable for block reports.
 
 ## Infrastructure used
 `infra/protocol.py` (per-session configs and the startup check), `Shard.create`, `wait_for_deploy_included`, `wait_for_block_visible`, `assert_block_finalized_on_all_nodes`, `Node.read_channel`, `poll_until` and `infra/p2p_client.NodeClient.block_request`. Under Docker the test skips on a non-Linux host, as `test_slash` does, because the nodes reach the test's P2P client only with native Linux networking.
