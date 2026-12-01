@@ -61,6 +61,7 @@ markers = [
 	"remote_shard: allow this test to run against an adopted shard with --provider=remote",
 	"isolated_shard: order this test before tests that use the session-scoped shared shard to avoid running both shards at once",
 	"opt_in(env_var, value=None): deselect this test unless the environment variable is set to the given value, or is nonempty if no value is given",
+	"protocol_version(*versions): the Casper protocol versions this test is written for (unmarked tests: protocol 1); deselected in a session that runs another version (--protocol-version)",
 ]
 # Per-test timeout (seconds). Includes fixture setup time, so session-scoped
 # fixtures (shard startup: compose up + 5 containers reaching Running state)

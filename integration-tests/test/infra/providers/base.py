@@ -21,6 +21,7 @@ import requests
 import typing_extensions
 
 from ..config import NodeConfig, ShardConfig
+from ..protocol import assert_protocol_version
 from ..types import PortMapping
 
 logger = logging.getLogger(__name__)
@@ -380,16 +381,21 @@ def wait_for_handles_or_archive(
     handles: Sequence[NodeHandle],
     archive_dir: Path,
     timeout: int,
+    protocol_version: Optional[int] = None,
 ) -> None:
     """Wait for each handle to reach Running, archiving logs on failure.
 
+    With ``protocol_version``, each node must then report that Casper protocol
+    version (``infra/protocol.py``). A node that reports another version fails
+    here, so a test never runs on a node that ignores the session's protocol.
+
     Providers call this from their spawn sites (``create_shard``,
-    ``create_standalone``, ``add_node``) BEFORE the handle is tracked
-    in ``_active_handles``. That ordering matters: if the wait raises,
-    the framework's normal teardown paths can't see the handle to
-    archive it, and the post-mortem rnode log is lost. Archive every
-    handle to ``archive_dir`` here before re-raising so each spawned
-    process's log survives an early startup failure.
+    ``create_standalone``, ``add_node``). A provider may not track a handle
+    in ``_active_handles`` until this returns, so its teardown would not see
+    it: archive every handle to ``archive_dir`` here before re-raising so
+    each spawned process's log survives an early startup failure. A provider
+    whose processes outlive a failed wait (the subprocess provider) tracks
+    them first, so teardown also stops them.
     """
     # Local import to avoid circular dependency on infra.polling at
     # module-load time. base.py is a protocol contract that polling
@@ -405,6 +411,8 @@ def wait_for_handles_or_archive(
                 timeout=timeout,
                 status_url=f"http://{h.grpc_host}:{h.ports.http}/api/status",
             )
+        if protocol_version is not None:
+            assert_protocol_version(handles, protocol_version)
     except Exception:
         archive_handles(handles, archive_dir)
         raise

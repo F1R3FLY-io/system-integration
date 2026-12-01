@@ -174,7 +174,11 @@ def test_remote_runs_only_tests_marked_remote_shard():
     conftest = importlib.import_module("test.conftest")
 
     class Config:
-        stash = {conftest._NODE_CAPABILITIES: frozenset()}
+        stash = {
+            conftest._NODE_CAPABILITIES: frozenset(),
+            conftest._PROTOCOL_VERSION: 1,
+            conftest._BASE_PROTOCOL_VERSION: 1,
+        }
 
         @staticmethod
         def getoption(name):
