@@ -51,6 +51,13 @@ from .node import Node
 
 _HANDSHAKE_RESPONSE = "ProtocolHandshakeResponse"
 
+# Ports the client's transport server binds, so a host firewall can admit the
+# nodes' dial-back to these ports only (ci/oci-runners/cloud-init-runner.yml.tmpl).
+# The span is inside the range reserve-shard-ports.sh keeps from the kernel's
+# ephemeral pool, and no shard binds it (compose publishes 40400-40455 and
+# PortAllocator starts at 41000).
+REPLY_PORTS = range(40900, 41000)
+
 
 class P2PTimeoutError(Exception):
     """A node did not deliver the expected message in time."""
@@ -109,6 +116,20 @@ def _free_port() -> int:
         return sock.getsockname()[1]
     finally:
         sock.close()
+
+
+def _bind_reply_port(server: grpc.Server, host: str, credentials) -> int:
+    """Bind ``server`` to the first free port of ``REPLY_PORTS`` on ``host``."""
+    for port in REPLY_PORTS:
+        try:
+            bound = server.add_secure_port(f"{host}:{port}", credentials)
+        except RuntimeError:
+            continue
+        if bound:
+            return bound
+    raise RuntimeError(
+        f"no free P2P reply port on {host} in {REPLY_PORTS.start}-{REPLY_PORTS.stop - 1}"
+    )
 
 
 def _decompress(content: bytes, length: int) -> bytes:
@@ -230,9 +251,15 @@ class NodeClient:
         self._inbox = _Inbox()
         self._identities: Dict[Tuple[str, int], Header] = {}
         self._channels: Dict[Tuple[str, int], grpc.Channel] = {}
-        self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
-        port = self._server.add_secure_port(
-            f"{reply_host}:0",
+        # gRPC sets SO_REUSEPORT by default on Linux. Two clients could then
+        # bind one port and receive each other's replies, so turn it off and
+        # let a bind to a used port fail.
+        self._server = grpc.server(
+            futures.ThreadPoolExecutor(max_workers=4), options=(("grpc.so_reuseport", 0),)
+        )
+        port = _bind_reply_port(
+            self._server,
+            reply_host,
             grpc.ssl_server_credentials([(self._key_pem, self._certificate_pem)]),
         )
         self._sender = NodeProto(
@@ -308,7 +335,15 @@ class NodeClient:
                     self._receive_timeout,
                 )
             except TimeoutError as e:
-                raise P2PTimeoutError("a handshake response", peer) from e
+                # The node answers by dialing this client back. A host
+                # firewall that rejects input from the node's network (for
+                # example, a Docker bridge) blocks that dial silently.
+                reply = f"{self._sender.host.decode()}:{self._sender.tcp_port}"
+                raise P2PTimeoutError(
+                    f"a handshake response (the node dials it back to {reply}; check "
+                    f"that the host accepts input from the node's network)",
+                    peer,
+                ) from e
             assert isinstance(response, Header)
             self._identities[address] = response
         return self._identities[address]

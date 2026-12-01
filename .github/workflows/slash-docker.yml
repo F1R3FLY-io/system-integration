@@ -1,0 +1,95 @@
+name: Slashing suite (Docker)
+
+# test_slash.py drives an attacker P2P client that the nodes dial back. Under
+# the docker provider they dial the shard network's gateway, so this path
+# depends on host networking that smoke-test.yml does not exercise. The job
+# runs the suite under Docker on native Linux when that path or the runner
+# networking changes. It is not a required check (.mergify.yml).
+#
+# A GitHub-hosted runner accepts input from Docker networks, so a pass here
+# shows that the reply path works on an open host firewall. It does not show
+# that the OCI runners' firewall rule (ci/oci-runners/cloud-init-runner.yml.tmpl)
+# works: the docker legs of f1r3node-rust CI and the runner's console log show
+# that after a repin.
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/slash-docker.yml"
+      - "ci/oci-runners/cloud-init-runner.yml.tmpl"
+      - "integration-tests/test/infra/compose.py"
+      - "integration-tests/test/infra/p2p_client.py"
+      - "integration-tests/test/infra/ports.py"
+      - "integration-tests/test/infra/providers/docker.py"
+      - "integration-tests/test/tests/custom/test_slash.py"
+      - "scripts/ci/reserve-shard-ports.sh"
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Node image to test.
+        required: false
+        default: f1r3flyindustries/f1r3fly-rust:dev
+
+permissions:
+  contents: read
+
+env:
+  # services.yml uses SSH URLs; CI has no SSH key, so rewrite to HTTPS.
+  GIT_CONFIG_PARAMETERS: "'url.https://github.com/.insteadOf=git@github.com:'"
+
+jobs:
+  slash-docker:
+    name: "test_slash.py (docker)"
+    runs-on: ubuntu-latest
+    # Each case sets its own pytest timeout (30 or 40 minutes), and a test's
+    # marker overrides --timeout. The job limit leaves room for two cases
+    # that run to their limit and for the others.
+    timeout-minutes: 150
+    env:
+      F1R3FLY_NODE_IMAGE: ${{ inputs.image || 'f1r3flyindustries/f1r3fly-rust:dev' }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Reserve shard ports from the ephemeral range
+        run: ./scripts/ci/reserve-shard-ports.sh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: |
+          pip install poetry
+          poetry install --with integration
+      - name: Clone f1r3node-rust (defaults.conf for NodeConf)
+        run: poetry run shardctl clone f1r3node-rust
+      - name: Pull the node image
+        run: docker pull "$F1R3FLY_NODE_IMAGE"
+      # Diagnostic only: this step adds no rule. It records whether the
+      # host firewall accepts input from Docker networks.
+      - name: Host INPUT chain
+        run: sudo iptables -S INPUT
+      - name: Run test_slash.py under Docker
+        run: |
+          poetry run shardctl test --rust --pytest-args \
+            "integration-tests/test/tests/custom/test_slash.py"
+      - name: Test report
+        if: always()
+        run: |
+          [ -f integration-tests/report.json ] || (echo "FAIL: report.json not generated" && exit 1)
+          poetry run shardctl test-report
+      - name: Collect logs
+        if: always()
+        run: |
+          mkdir -p /tmp/logs
+          docker ps -a > /tmp/logs/containers.txt 2>&1 || true
+          cp integration-tests/report.json /tmp/logs/ 2>/dev/null || true
+          # The harness archives each node's log here when it tears a node
+          # down, so a failed test's logs exist even after its containers.
+          cp -R integration-tests/log-archive /tmp/logs/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs-slash-docker
+          path: /tmp/logs/
+          retention-days: 7
+      - name: Cleanup
+        if: always()
+        run: |
+          poetry run shardctl reset -y
+          poetry run shardctl test-reset

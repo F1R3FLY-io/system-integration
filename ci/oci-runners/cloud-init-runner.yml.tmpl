@@ -266,6 +266,33 @@ write_files:
         done
       }
 
+      # Docker bridge ingress. The stock OCI Ubuntu image ends its iptables
+      # INPUT chain with a REJECT rule that allows only SSH. A container that
+      # dials the host at its network's gateway passes through INPUT, so the
+      # rule rejects it. The test_slash.py P2P client listens on the shard
+      # network's gateway, and each node dials it back there to answer a
+      # handshake: on the docker legs of f1r3node-rust CI run 46716485999 all
+      # 7 cases failed with "did not deliver a handshake response".
+      #
+      # Accept only that dial-back: TCP from a user-defined Docker network
+      # (the br-* interfaces the shard networks use) to the client's reply
+      # ports (REPLY_PORTS in integration-tests/test/infra/p2p_client.py; a
+      # unit test keeps the two equal). Every other container-to-host
+      # connection stays rejected. The rule is not saved, so it lasts only
+      # for this VM. A failure is logged, not fatal: only the docker legs of
+      # test_slash.py need the rule, and they fail with the handshake error
+      # without it.
+      P2P_REPLY_PORTS="40900:40999"
+      if command -v iptables >/dev/null 2>&1; then
+        rule=(INPUT -i br-+ -p tcp --dport "$P2P_REPLY_PORTS" -j ACCEPT)
+        iptables -C "${rule[@]}" 2>/dev/null ||
+          iptables -I "${rule[@]}" ||
+          log "WARN: could not accept the P2P reply ports from Docker networks"
+        log "Docker bridge ingress: $(iptables -S INPUT 2>&1 | tr '\n' ';')"
+      else
+        log "WARN: iptables not found; Docker bridge ingress unchanged"
+      fi
+
       log "=== Configure runner as ephemeral, repo-scoped ==="
       # No --disableupdate: if the baked image's runner version gets
       # deprecated by GitHub before the image is replaced, the runner
