@@ -836,6 +836,10 @@ class SubprocessProvider:
             )
 
         register_fresh_shard(handles)
+        # Track the processes before the readiness and protocol checks, so a
+        # node that starts and then fails a check is still stopped by
+        # destroy/cleanup_all rather than left running.
+        self._active_handles.extend(handles)
         # ── Wait for all to reach Running ──
         if wait_running:
             archive_dir = self._archive_dir / f"shard{self._shard_counter}"
@@ -858,7 +862,6 @@ class SubprocessProvider:
                 archive_handles(handles + queues, archive_dir)
                 raise
 
-        self._active_handles.extend(handles)
         return handles
 
     def _write_genesis(self, config: ShardConfig, target_dir: Path) -> Path:
@@ -1011,6 +1014,8 @@ class SubprocessProvider:
             use_shard_conf=use_shard_conf,
         )
 
+        # Tracked before the checks, so a failed start is still stopped.
+        self._active_handles.append(handle)
         if wait_running:
             wait_for_handles_or_archive(
                 [handle],
@@ -1018,8 +1023,6 @@ class SubprocessProvider:
                 self._timeouts.node_startup,
                 protocol_version=self._paths.protocol_version,
             )
-
-        self._active_handles.append(handle)
         return handle
 
     def recreate_standalone(
@@ -1105,6 +1108,8 @@ class SubprocessProvider:
             use_shard_conf=use_shard_conf,
         )
 
+        # Tracked before the checks, so a failed start is still stopped.
+        self._active_handles.append(new_handle)
         if wait_running:
             wait_for_handles_or_archive(
                 [new_handle],
@@ -1112,8 +1117,6 @@ class SubprocessProvider:
                 self._timeouts.node_startup,
                 protocol_version=self._paths.protocol_version,
             )
-
-        self._active_handles.append(new_handle)
         return new_handle
 
     def _spawn_with_config_override(

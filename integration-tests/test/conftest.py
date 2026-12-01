@@ -50,10 +50,9 @@ from .infra.timeouts import TimeoutHierarchy
 
 _NODE_CAPABILITIES = pytest.StashKey[frozenset[str]]()
 _PROTOCOL_VERSION = pytest.StashKey[int]()
-
-# Protocol a test without a ``protocol_version`` marker is written for: the
-# shared suite assumes the legacy executor.
-_UNMARKED_PROTOCOLS = frozenset({1})
+# The protocol conf/rust.conf sets. A test without a ``protocol_version``
+# marker is written for it: the shared suite runs on the base configs.
+_BASE_PROTOCOL_VERSION = pytest.StashKey[int]()
 
 
 def pytest_addoption(parser):
@@ -222,8 +221,11 @@ def pytest_configure(config):
         raise pytest.UsageError("--readonly-history-blocks must be a positive integer")
 
     try:
-        config.stash[_PROTOCOL_VERSION] = _session_protocol_version(config)
-    except ValueError as exc:
+        config.stash[_BASE_PROTOCOL_VERSION] = _base_protocol_version()
+        config.stash[_PROTOCOL_VERSION] = _session_protocol_version(
+            config, config.stash[_BASE_PROTOCOL_VERSION]
+        )
+    except (OSError, ValueError) as exc:
         raise pytest.UsageError(str(exc)) from exc
 
     try:
@@ -234,24 +236,30 @@ def pytest_configure(config):
         raise pytest.UsageError(str(exc)) from exc
 
 
-def _session_protocol_version(config) -> int:
-    """``--protocol-version``, else ``$F1R3FLY_PROTOCOL_VERSION``, else the
-    version the base shard config sets."""
+def _base_protocol_version() -> int:
+    """The protocol version the base shard config (conf/rust.conf) sets."""
+    rust_conf = Path(__file__).resolve().parents[2] / "conf" / "rust.conf"
+    return configured_protocol_version(rust_conf.read_text(encoding="utf-8"), str(rust_conf))
+
+
+def _session_protocol_version(config, base: int) -> int:
+    """``--protocol-version``, else ``$F1R3FLY_PROTOCOL_VERSION``, else
+    ``base``."""
     option = config.getoption("--protocol-version")
     if option is not None:
         return parse_protocol_version(option, "--protocol-version")
     env = os.environ.get(PROTOCOL_VERSION_ENV)
     if env:
         return parse_protocol_version(env, PROTOCOL_VERSION_ENV)
-    rust_conf = Path(__file__).resolve().parents[2] / "conf" / "rust.conf"
-    return configured_protocol_version(rust_conf.read_text(encoding="utf-8"), str(rust_conf))
+    return base
 
 
-def _written_for(item) -> frozenset[int]:
-    """The protocol versions a test is written for."""
+def _written_for(item, base: int) -> frozenset[int]:
+    """The protocol versions a test is written for: its ``protocol_version``
+    marker, else ``base``."""
     markers = tuple(item.iter_markers("protocol_version"))
     if not markers:
-        return _UNMARKED_PROTOCOLS
+        return frozenset({base})
     versions = set()
     for marker in markers:
         if marker.kwargs or not marker.args:
@@ -289,9 +297,10 @@ def pytest_collection_modifyitems(config, items):
     the isolated-first ordering is not silently undone by them.
     """
     protocol = config.stash[_PROTOCOL_VERSION]
+    base = config.stash[_BASE_PROTOCOL_VERSION]
 
     def selected(item) -> bool:
-        return _opted_in(item) and protocol in _written_for(item)
+        return _opted_in(item) and protocol in _written_for(item, base)
 
     deselected = [item for item in items if not selected(item)]
     if deselected:
@@ -512,7 +521,7 @@ def provider(request, port_allocator, session_id, timeouts, resource_paths, remo
 
 
 @pytest.fixture(scope="session")
-def shared_shard(request, provider, timeouts) -> Iterator[Shard]:
+def shared_shard(request, provider, timeouts, protocol_version) -> Iterator[Shard]:
     """Session-scoped 3-validator shard (boot + v1 + v2 + v3).
 
     Used by tests that need a pre-running shard. Tests that modify
@@ -558,7 +567,7 @@ def shared_shard(request, provider, timeouts) -> Iterator[Shard]:
     if request.config.getoption("--skip-setup"):
         adopted_id = request.config.getoption("--session-id")
         handles = provider.adopt_session(adopted_id)
-        shard = Shard.from_handles(provider, handles, config, timeouts)
+        shard = Shard.from_handles(provider, handles, config, timeouts, protocol_version)
         yield shard
         shard.destroy()  # no-op for adopted shards
         return

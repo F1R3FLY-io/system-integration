@@ -10,6 +10,7 @@ import dataclasses
 import os
 from typing import Dict, FrozenSet, List, Optional, Tuple
 
+from .protocol import configured_protocol_version, protocol_conf_copies
 from .types import NodeRole, ValidatorIdentity
 
 _DEFAULT_IMAGE = "f1r3flyindustries/f1r3fly-rust:latest"
@@ -307,8 +308,6 @@ class ResourcePaths:
 
     def with_protocol_version(self, protocol_version: Optional[int]) -> "ResourcePaths":
         """These paths with node configs for ``protocol_version``."""
-        from .protocol import configured_protocol_version, protocol_conf_copies
-
         base = {}
         for conf in (self.rust_conf, self.standalone_conf):
             with open(conf, encoding="utf-8") as source:

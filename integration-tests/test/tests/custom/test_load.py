@@ -130,7 +130,9 @@ def _acquire_shard(request, provider, timeouts, config: Optional[ShardConfig] = 
         if node_cpus:
             raise ValueError("LOAD_TEST_NODE_CPUS applies only to a shard this test builds")
         handles = provider.adopt_session(request.config.getoption("--session-id"))
-        return Shard.from_handles(provider, handles, None, timeouts)
+        return Shard.from_handles(
+            provider, handles, None, timeouts, request.getfixturevalue("protocol_version")
+        )
     config = config or _load_shard_config()
     if node_cpus:
         config = dataclasses.replace(

@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from typing import Dict, Generator, List, Optional, Tuple
 
 from .node import Node
+from .protocol import assert_protocol_version
 from .types import NodeRole, ValidatorIdentity
 
 logger = logging.getLogger(__name__)
@@ -84,7 +85,9 @@ class Shard:
         )
 
     @classmethod
-    def from_handles(cls, provider, handles, config, timeouts) -> "Shard":
+    def from_handles(
+        cls, provider, handles, config, timeouts, protocol_version: Optional[int] = None
+    ) -> "Shard":
         """Build a Shard around already-running handles (no provider.create_shard).
 
         Used by the ``--skip-setup --session-id`` path to wrap containers
@@ -92,7 +95,13 @@ class Shard:
         is a no-op — the shard was kept alive intentionally and will be
         cleaned up explicitly by ``shardctl test-reset`` or the next
         ``shardctl test --keep-running`` cycle.
+
+        With ``protocol_version``, every adopted node must report that Casper
+        protocol version, as a node this session starts must: a shard kept
+        from a session at another protocol fails here.
         """
+        if protocol_version is not None:
+            assert_protocol_version(handles, protocol_version)
         return cls(
             provider=provider,
             handles=handles,

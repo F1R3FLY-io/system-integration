@@ -84,7 +84,7 @@ Run only with `--protocol-version 7` (`test/protocol-7-suite.txt`); deselected i
 
 | Tests | File | Summary |
 |---|---|---|
-| 1 | [test_protocol7_blocks](test_protocol7_blocks.md) | A deploy finalizes at protocol 7 in a v6 block with no system deploys, whose hash and commitment pyf1r3fly reproduces |
+| 1 | [test_protocol7_blocks](test_protocol7_blocks.md) | A deploy's block finalizes at protocol 7 and its effect reaches the finalized state; the v6 block has no system deploys, and pyf1r3fly reproduces its hash and commitment |
 
 **Total: 1 test across 1 file.**
 

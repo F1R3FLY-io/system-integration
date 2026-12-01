@@ -149,6 +149,7 @@ def test_full_suite_option_controls_capability_gated_regressions(monkeypatch):
             stash = {
                 integration_conftest._NODE_CAPABILITIES: frozenset(),
                 integration_conftest._PROTOCOL_VERSION: 1,
+                integration_conftest._BASE_PROTOCOL_VERSION: 1,
             }
 
             @staticmethod

@@ -80,16 +80,43 @@ def test_protocol_check_passes_when_every_node_reports_the_version(monkeypatch):
 
 
 def test_protocol_check_names_every_node_on_another_version(monkeypatch):
-    reported = {"boot": 7, "validator1": 1}
-    handles = [_handle("boot"), _handle("validator1")]
-    by_port = iter(reported[h.name] for h in handles)
-    monkeypatch.setattr(protocol, "reported_protocol_version", lambda host, port: next(by_port))
+    reported = {1: 7, 2: 1}
+    monkeypatch.setattr(protocol, "reported_protocol_version", lambda host, port: reported[port])
+    boot, v1 = _handle("boot"), _handle("validator1")
+    boot.ports.grpc_ext, v1.ports.grpc_ext = 1, 2
     with pytest.raises(protocol.ProtocolVersionMismatchError) as error:
-        protocol.assert_protocol_version(handles, 7)
+        protocol.assert_protocol_version([boot, v1], 7, grace=0)
     message = str(error.value)
     assert "validator1 reports 1" in message
     assert "boot" not in message
     assert "does not report a version counts as protocol 1" in message
+
+
+def test_protocol_check_notes_unreported_versions_only_when_one_reads_as_default(monkeypatch):
+    monkeypatch.setattr(protocol, "reported_protocol_version", lambda host, port: 3)
+    with pytest.raises(protocol.ProtocolVersionMismatchError) as error:
+        protocol.assert_protocol_version([_handle("boot")], 7, grace=0)
+    assert "boot reports 3" in str(error.value)
+    assert "does not report a version" not in str(error.value)
+
+
+def test_protocol_check_reads_a_default_version_again_within_the_grace(monkeypatch):
+    reads = iter([1, 1, 7])
+    monkeypatch.setattr(protocol, "reported_protocol_version", lambda host, port: next(reads))
+    monkeypatch.setattr(protocol.time, "sleep", lambda _seconds: None)
+    protocol.assert_protocol_version([_handle("boot")], 7, grace=60)
+
+
+def test_adopted_shard_is_checked_against_the_session_protocol(monkeypatch):
+    from test.infra import shard as shard_mod
+
+    checked = []
+    monkeypatch.setattr(
+        shard_mod, "assert_protocol_version", lambda handles, version: checked.append(version)
+    )
+    monkeypatch.setattr(shard_mod.Shard, "__init__", lambda self, **_kwargs: None)
+    shard_mod.Shard.from_handles(None, [_handle("boot")], None, None, 7)
+    assert checked == [7]
 
 
 def _conftest():
@@ -98,7 +125,11 @@ def _conftest():
 
 class _Config:
     def __init__(self, conftest, version):
-        self.stash = {conftest._PROTOCOL_VERSION: version, conftest._NODE_CAPABILITIES: frozenset()}
+        self.stash = {
+            conftest._PROTOCOL_VERSION: version,
+            conftest._BASE_PROTOCOL_VERSION: 1,
+            conftest._NODE_CAPABILITIES: frozenset(),
+        }
         self.deselected = []
         self.hook = SimpleNamespace(pytest_deselected=lambda items: self.deselected.extend(items))
 
@@ -133,6 +164,15 @@ def test_tests_for_another_protocol_are_deselected_not_skipped(version, kept):
     assert sorted(item.nodeid for item in config.deselected) == sorted(
         {"unmarked", "protocol7", "both"} - set(kept)
     )
+
+
+def test_unmarked_tests_follow_the_base_config_version():
+    conftest = _conftest()
+    items = [_Item("unmarked"), _Item("protocol1", 1)]
+    config = _Config(conftest, 7)
+    config.stash[conftest._BASE_PROTOCOL_VERSION] = 7
+    conftest.pytest_collection_modifyitems(config, items)
+    assert [item.nodeid for item in items] == ["unmarked"]
 
 
 def test_protocol_version_marker_takes_positive_integers():

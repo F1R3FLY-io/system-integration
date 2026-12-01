@@ -13,12 +13,17 @@ as if it ran the selected protocol.
 
 from __future__ import annotations
 
+import atexit
 import os
 import re
+import shutil
 import tempfile
+import time
 from typing import Optional, Sequence
 
-from f1r3fly.client import DEFAULT_CASPER_PROTOCOL_VERSION, F1r3flyClient
+# This module loads no gRPC code at import time: the conftest disables
+# gRPC fork support before gRPC loads, and config.py imports this module.
+# The client is imported where a node is called.
 
 # Environment default for ``--protocol-version``, for CI jobs.
 PROTOCOL_VERSION_ENV = "F1R3FLY_PROTOCOL_VERSION"
@@ -60,7 +65,9 @@ def protocol_conf_copies(paths: Sequence[str], version: int, directory: Optional
     """Copies of the config files at ``paths`` with ``protocol-version`` set
     to ``version``, written to ``directory`` (a new temporary directory by
     default). Returns the copies' paths in the order of ``paths``."""
-    directory = directory or tempfile.mkdtemp(prefix=f"f1r3fly-protocol-{version}-")
+    if directory is None:
+        directory = tempfile.mkdtemp(prefix=f"f1r3fly-protocol-{version}-")
+        atexit.register(shutil.rmtree, directory, ignore_errors=True)
     copies = []
     for path in paths:
         with open(path, encoding="utf-8") as source:
@@ -76,6 +83,8 @@ def reported_protocol_version(host: str, grpc_port: int) -> int:
     """The protocol version a running node reports. A node that does not
     report one (node ``dev``) runs protocol 1. Call this only after the node
     is ready: before its Casper instance starts, a node reports no version."""
+    from f1r3fly.client import F1r3flyClient
+
     client = F1r3flyClient(host, grpc_port)
     try:
         return client.casper_protocol_version()
@@ -83,11 +92,26 @@ def reported_protocol_version(host: str, grpc_port: int) -> int:
         client.close()
 
 
-def assert_protocol_version(handles, expected: int) -> None:
-    """Every node in ``handles`` reports protocol ``expected``."""
+def assert_protocol_version(handles, expected: int, grace: float = 10.0) -> None:
+    """Every node in ``handles`` reports protocol ``expected``.
+
+    A node that reports the SDK's default version (no version reported) while
+    another is expected is read again for up to ``grace`` seconds, in case it
+    answered before its Casper instance started."""
+    from f1r3fly.client import DEFAULT_CASPER_PROTOCOL_VERSION
+
     wrong = {}
     for handle in handles:
-        reported = reported_protocol_version(handle.grpc_host, handle.ports.grpc_ext)
+        deadline = time.monotonic() + grace
+        while True:
+            reported = reported_protocol_version(handle.grpc_host, handle.ports.grpc_ext)
+            if (
+                reported == expected
+                or reported != DEFAULT_CASPER_PROTOCOL_VERSION
+                or time.monotonic() >= deadline
+            ):
+                break
+            time.sleep(1.0)
         if reported != expected:
             wrong[handle.name] = reported
     if wrong:
@@ -95,7 +119,7 @@ def assert_protocol_version(handles, expected: int) -> None:
         unreported = (
             f" A node that does not report a version counts as protocol "
             f"{DEFAULT_CASPER_PROTOCOL_VERSION}."
-            if expected != DEFAULT_CASPER_PROTOCOL_VERSION
+            if DEFAULT_CASPER_PROTOCOL_VERSION in wrong.values()
             else ""
         )
         raise ProtocolVersionMismatchError(

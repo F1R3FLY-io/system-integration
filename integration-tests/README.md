@@ -120,7 +120,7 @@ F1R3FLY_NODE_BINARY=/path/to/protocol-7/node \
   --protocol-version 7 --provider=subprocess
 ```
 
-A node that reports another version fails at startup with a message that names it, so a wrong build never passes. CI runs it with the manual `Protocol 7 suite` workflow (`.github/workflows/protocol-7.yml`), given a protocol 7 image.
+The copies live in a temporary `f1r3fly-protocol-<N>-*` directory, removed when the session exits. A node that reports another version fails at startup with a message that names it, so a wrong build never passes. A shard adopted with `--skip-setup` is checked the same way. CI runs it with the manual `Protocol 7 suite` workflow (`.github/workflows/protocol-7.yml`), given a protocol 7 image.
 
 ---
 

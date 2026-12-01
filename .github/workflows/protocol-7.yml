@@ -45,8 +45,8 @@ jobs:
         run: docker pull "$F1R3FLY_NODE_IMAGE"
       - name: Run the protocol 7 suite
         run: |
-          poetry run shardctl test --rust \
-            --pytest-args "$(tr '\n' ' ' < integration-tests/test/protocol-7-suite.txt) --timeout=900"
+          poetry run shardctl test --rust --pytest-args \
+            "$(tr '\n' ' ' < integration-tests/test/protocol-7-suite.txt) --protocol-version 7 --timeout=900"
       - name: Test report
         if: always()
         run: |
@@ -62,6 +62,9 @@ jobs:
             docker logs "$c" > "/tmp/logs/${name}.log" 2>&1 || true
           done
           cp integration-tests/report.json /tmp/logs/ 2>/dev/null || true
+          # The harness archives each node's log here when it tears a node
+          # down, so a failed test's logs exist even after its containers.
+          cp -R integration-tests/log-archive /tmp/logs/ 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
