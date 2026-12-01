@@ -299,6 +299,17 @@ def assert_block_finalized_on_all_nodes(
                         "fault_tolerance": None,
                         "transient_error": "received but not added yet",
                     }
+                elif "Block not found" in msg and timeout > 0:
+                    # A node that was paused or is behind does not have the
+                    # block yet. While time remains, it is "not finalized yet"
+                    # on that node. At the deadline the node fails the
+                    # assertion with this error. With timeout=0 the error is
+                    # raised, as before.
+                    not_finalized[node.name] = {
+                        "block_number": None,
+                        "fault_tolerance": None,
+                        "transient_error": msg,
+                    }
                 else:
                     raise
         if not not_finalized or time.time() >= deadline:
