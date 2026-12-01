@@ -5,14 +5,23 @@ name: Slashing suite (Docker)
 # depends on host networking that smoke-test.yml does not exercise. The job
 # runs the suite under Docker on native Linux when that path or the runner
 # networking changes. It is not a required check (.mergify.yml).
+#
+# A GitHub-hosted runner accepts input from Docker networks, so a pass here
+# shows that the reply path works on an open host firewall. It does not show
+# that the OCI runners' firewall rule (ci/oci-runners/cloud-init-runner.yml.tmpl)
+# works: the docker legs of f1r3node-rust CI and the runner's console log show
+# that after a repin.
 on:
   pull_request:
     paths:
       - ".github/workflows/slash-docker.yml"
       - "ci/oci-runners/cloud-init-runner.yml.tmpl"
+      - "integration-tests/test/infra/compose.py"
       - "integration-tests/test/infra/p2p_client.py"
+      - "integration-tests/test/infra/ports.py"
       - "integration-tests/test/infra/providers/docker.py"
       - "integration-tests/test/tests/custom/test_slash.py"
+      - "scripts/ci/reserve-shard-ports.sh"
   workflow_dispatch:
     inputs:
       image:
@@ -31,7 +40,10 @@ jobs:
   slash-docker:
     name: "test_slash.py (docker)"
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Each case sets its own pytest timeout (30 or 40 minutes), and a test's
+    # marker overrides --timeout. The job limit leaves room for two cases
+    # that run to their limit and for the others.
+    timeout-minutes: 150
     env:
       F1R3FLY_NODE_IMAGE: ${{ inputs.image || 'f1r3flyindustries/f1r3fly-rust:dev' }}
     steps:
@@ -48,12 +60,14 @@ jobs:
         run: poetry run shardctl clone f1r3node-rust
       - name: Pull the node image
         run: docker pull "$F1R3FLY_NODE_IMAGE"
+      # Diagnostic only: this step adds no rule. It records whether the
+      # host firewall accepts input from Docker networks.
       - name: Host INPUT chain
         run: sudo iptables -S INPUT
       - name: Run test_slash.py under Docker
         run: |
           poetry run shardctl test --rust --pytest-args \
-            "integration-tests/test/tests/custom/test_slash.py --timeout=900"
+            "integration-tests/test/tests/custom/test_slash.py"
       - name: Test report
         if: always()
         run: |
