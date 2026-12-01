@@ -843,7 +843,12 @@ class SubprocessProvider:
                 self._deploy_queues[h.name][0] for h in handles if h.name in self._deploy_queues
             ]
             try:
-                wait_for_handles_or_archive(handles, archive_dir, self._timeouts.node_startup)
+                wait_for_handles_or_archive(
+                    handles,
+                    archive_dir,
+                    self._timeouts.node_startup,
+                    protocol_version=self._paths.protocol_version,
+                )
                 confirm_fresh_validators(boot_handle, handles[1:])
                 wait_for_deploy_queues(
                     [f"http://{q.grpc_host}:{q.ports.http}/queue/status" for q in queues],
@@ -1011,6 +1016,7 @@ class SubprocessProvider:
                 [handle],
                 self._archive_dir,
                 self._timeouts.node_startup,
+                protocol_version=self._paths.protocol_version,
             )
 
         self._active_handles.append(handle)
@@ -1104,6 +1110,7 @@ class SubprocessProvider:
                 [new_handle],
                 self._archive_dir,
                 self._timeouts.node_startup,
+                protocol_version=self._paths.protocol_version,
             )
 
         self._active_handles.append(new_handle)
@@ -1280,6 +1287,7 @@ class SubprocessProvider:
                 [handle],
                 self._archive_dir,
                 self._timeouts.node_startup,
+                protocol_version=self._paths.protocol_version,
             )
             confirm_fresh_validators(bootstrap_handle, [handle])
         return handle

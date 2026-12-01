@@ -380,8 +380,13 @@ def wait_for_handles_or_archive(
     handles: Sequence[NodeHandle],
     archive_dir: Path,
     timeout: int,
+    protocol_version: Optional[int] = None,
 ) -> None:
     """Wait for each handle to reach Running, archiving logs on failure.
+
+    With ``protocol_version``, each node must then report that Casper protocol
+    version (``infra/protocol.py``). A node that reports another version fails
+    here, so a test never runs on a node that ignores the session's protocol.
 
     Providers call this from their spawn sites (``create_shard``,
     ``create_standalone``, ``add_node``) BEFORE the handle is tracked
@@ -405,6 +410,10 @@ def wait_for_handles_or_archive(
                 timeout=timeout,
                 status_url=f"http://{h.grpc_host}:{h.ports.http}/api/status",
             )
+        if protocol_version is not None:
+            from ..protocol import assert_protocol_version
+
+            assert_protocol_version(handles, protocol_version)
     except Exception:
         archive_handles(handles, archive_dir)
         raise

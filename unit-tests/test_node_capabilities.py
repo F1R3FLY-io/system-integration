@@ -146,7 +146,10 @@ def test_full_suite_option_controls_capability_gated_regressions(monkeypatch):
     for run_all, expect_skip in ((False, True), (True, False)):
 
         class Config:
-            stash = {integration_conftest._NODE_CAPABILITIES: frozenset()}
+            stash = {
+                integration_conftest._NODE_CAPABILITIES: frozenset(),
+                integration_conftest._PROTOCOL_VERSION: 1,
+            }
 
             @staticmethod
             def getoption(name):

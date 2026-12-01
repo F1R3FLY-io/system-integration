@@ -37,6 +37,11 @@ from .infra.node_capabilities import (
     validate_node_capabilities,
 )
 from .infra.ports import PortAllocator
+from .infra.protocol import (
+    PROTOCOL_VERSION_ENV,
+    configured_protocol_version,
+    parse_protocol_version,
+)
 from .infra.providers.docker import DockerProvider
 from .infra.shard import Shard
 from .infra.timeouts import TimeoutHierarchy
@@ -44,6 +49,11 @@ from .infra.timeouts import TimeoutHierarchy
 # ── Hooks ────────────────────────────────────────────────────────────
 
 _NODE_CAPABILITIES = pytest.StashKey[frozenset[str]]()
+_PROTOCOL_VERSION = pytest.StashKey[int]()
+
+# Protocol a test without a ``protocol_version`` marker is written for: the
+# shared suite assumes the legacy executor.
+_UNMARKED_PROTOCOLS = frozenset({1})
 
 
 def pytest_addoption(parser):
@@ -170,6 +180,19 @@ def pytest_addoption(parser):
         "all of their requirements are declared.",
     )
     group.addoption(
+        "--protocol-version",
+        action="store",
+        default=None,
+        metavar="N",
+        help="Casper protocol version the session's nodes run, set at genesis. "
+        f"Default: ${PROTOCOL_VERSION_ENV}, else the version conf/rust.conf sets. "
+        "Another version runs the nodes from per-session copies of the node "
+        "configs with only protocol-version changed. Each node must report the "
+        "version when it starts, or the test fails. Tests written for another "
+        "protocol (the protocol_version marker; unmarked tests are protocol 1) "
+        "are deselected.",
+    )
+    group.addoption(
         "--run-all-node-capability-tests",
         action="store_true",
         default=False,
@@ -199,11 +222,49 @@ def pytest_configure(config):
         raise pytest.UsageError("--readonly-history-blocks must be a positive integer")
 
     try:
+        config.stash[_PROTOCOL_VERSION] = _session_protocol_version(config)
+    except ValueError as exc:
+        raise pytest.UsageError(str(exc)) from exc
+
+    try:
         config.stash[_NODE_CAPABILITIES] = validate_node_capabilities(
             config.getoption("--node-capability") or (), source="--node-capability"
         )
     except ValueError as exc:
         raise pytest.UsageError(str(exc)) from exc
+
+
+def _session_protocol_version(config) -> int:
+    """``--protocol-version``, else ``$F1R3FLY_PROTOCOL_VERSION``, else the
+    version the base shard config sets."""
+    option = config.getoption("--protocol-version")
+    if option is not None:
+        return parse_protocol_version(option, "--protocol-version")
+    env = os.environ.get(PROTOCOL_VERSION_ENV)
+    if env:
+        return parse_protocol_version(env, PROTOCOL_VERSION_ENV)
+    rust_conf = Path(__file__).resolve().parents[2] / "conf" / "rust.conf"
+    return configured_protocol_version(rust_conf.read_text(encoding="utf-8"), str(rust_conf))
+
+
+def _written_for(item) -> frozenset[int]:
+    """The protocol versions a test is written for."""
+    markers = tuple(item.iter_markers("protocol_version"))
+    if not markers:
+        return _UNMARKED_PROTOCOLS
+    versions = set()
+    for marker in markers:
+        if marker.kwargs or not marker.args:
+            raise pytest.UsageError(
+                f"{item.nodeid}: protocol_version takes one or more version numbers"
+            )
+        for version in marker.args:
+            if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+                raise pytest.UsageError(
+                    f"{item.nodeid}: protocol_version takes positive integers, got {version!r}"
+                )
+            versions.add(version)
+    return frozenset(versions)
 
 
 def _opted_in(item) -> bool:
@@ -218,15 +279,23 @@ def _opted_in(item) -> bool:
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
-    """Deselect opt-in tests, order isolated shards first and gate
-    node-capability regressions.
+    """Deselect opt-in tests and tests written for another protocol, order
+    isolated shards first and gate node-capability regressions.
+
+    Selection by protocol deselects and never skips: the soak preflight
+    fails any run that skips a test.
 
     ``trylast`` so this runs after other plugins' collection hooks and
     the isolated-first ordering is not silently undone by them.
     """
-    deselected = [item for item in items if not _opted_in(item)]
+    protocol = config.stash[_PROTOCOL_VERSION]
+
+    def selected(item) -> bool:
+        return _opted_in(item) and protocol in _written_for(item)
+
+    deselected = [item for item in items if not selected(item)]
     if deselected:
-        items[:] = [item for item in items if _opted_in(item)]
+        items[:] = [item for item in items if selected(item)]
         config.hook.pytest_deselected(items=deselected)
 
     isolated = [item for item in items if tuple(item.iter_markers("isolated_shard"))]
@@ -350,8 +419,14 @@ def node_conf() -> NodeConf:
 
 
 @pytest.fixture(scope="session")
-def resource_paths() -> ResourcePaths:
-    return ResourcePaths.resolve()
+def protocol_version(request) -> int:
+    """Casper protocol version the session's nodes run."""
+    return request.config.stash[_PROTOCOL_VERSION]
+
+
+@pytest.fixture(scope="session")
+def resource_paths(protocol_version) -> ResourcePaths:
+    return ResourcePaths.resolve(protocol_version)
 
 
 @pytest.fixture(scope="session")

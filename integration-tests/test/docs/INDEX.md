@@ -78,6 +78,18 @@ Each test spins up a single node with no peers. Used for heartbeat timing, stand
 
 ---
 
+## `tests/protocol7/` — Casper protocol 7 shards
+
+Run only with `--protocol-version 7` (`test/protocol-7-suite.txt`); deselected in a protocol 1 session. Marked `pytest.mark.xdist_group("protocol7")`.
+
+| Tests | File | Summary |
+|---|---|---|
+| 1 | [test_protocol7_blocks](test_protocol7_blocks.md) | A deploy finalizes at protocol 7 in a v6 block with no system deploys, whose hash and commitment pyf1r3fly reproduces |
+
+**Total: 1 test across 1 file.**
+
+---
+
 ## Summary
 
 | Directory | Files | Tests |
@@ -85,4 +97,5 @@ Each test spins up a single node with no peers. Used for heartbeat timing, stand
 | `tests/shared/` | 14 | 69 |
 | `tests/custom/` | 20 | 48 |
 | `tests/standalone/` | 5 | 14 |
-| **Total** | **39** | **131** |
+| `tests/protocol7/` | 1 | 1 |
+| **Total** | **40** | **132** |

@@ -587,6 +587,7 @@ def standalone_recreation(monkeypatch, tmp_path):
             standalone_conf=tmp_path / "standalone.conf",
             standalone_wallets=tmp_path / "wallets.txt",
             standalone_bonds=tmp_path / "bonds.txt",
+            protocol_version=1,
         ),
     )
 
@@ -662,7 +663,7 @@ def test_recreation_registers_replacement_before_readiness_check(
     provider._active_handles.append(original)
     observed = []
 
-    def wait(handles, *_args):
+    def wait(handles, *_args, **_kwargs):
         observed.extend(provider.active_handles)
         assert provider.active_handles == handles
 
@@ -794,7 +795,7 @@ def test_readiness_failure_can_destroy_replacement_through_original_handle(
     provider._active_handles.append(original)
     scan = log_scan(provider)
 
-    def fail(*_args):
+    def fail(*_args, **_kwargs):
         raise RuntimeError("readiness failed")
 
     monkeypatch.setattr(docker_mod, "wait_for_handles_or_archive", fail)

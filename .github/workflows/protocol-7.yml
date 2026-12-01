@@ -1,0 +1,75 @@
+name: Protocol 7 suite
+
+# Opt-in: the shared suite (smoke-test.yml, test/full-suite.txt) runs at
+# protocol 1. This workflow runs the tests marked protocol_version(7)
+# (integration-tests/test/protocol-7-suite.txt) with every node at protocol 7.
+# Each node must report protocol 7 when it starts, so an image without
+# protocol 7 support fails rather than passing at protocol 1.
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: >-
+          Node image that supports protocol 7 (built from f1r3node-rust ca-canary
+          after PR #1118).
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  # services.yml uses SSH URLs; CI has no SSH key, so rewrite to HTTPS.
+  GIT_CONFIG_PARAMETERS: "'url.https://github.com/.insteadOf=git@github.com:'"
+
+jobs:
+  protocol-7:
+    name: "Protocol 7 suite"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      F1R3FLY_NODE_IMAGE: ${{ inputs.image }}
+      F1R3FLY_PROTOCOL_VERSION: "7"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Reserve shard ports from the ephemeral range
+        run: ./scripts/ci/reserve-shard-ports.sh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: |
+          pip install poetry
+          poetry install --with integration
+      - name: Clone f1r3node-rust (defaults.conf for NodeConf)
+        run: poetry run shardctl clone f1r3node-rust
+      - name: Pull the protocol 7 image
+        run: docker pull "$F1R3FLY_NODE_IMAGE"
+      - name: Run the protocol 7 suite
+        run: |
+          poetry run shardctl test --rust \
+            --pytest-args "$(tr '\n' ' ' < integration-tests/test/protocol-7-suite.txt) --timeout=900"
+      - name: Test report
+        if: always()
+        run: |
+          [ -f integration-tests/report.json ] || (echo "FAIL: report.json not generated" && exit 1)
+          poetry run shardctl test-report
+      - name: Collect logs
+        if: always()
+        run: |
+          mkdir -p /tmp/logs
+          docker ps -a > /tmp/logs/containers.txt 2>&1 || true
+          for c in $(docker ps -aq --filter "name=rnode" 2>/dev/null); do
+            name=$(docker inspect --format '{{.Name}}' "$c" | sed 's|^/||')
+            docker logs "$c" > "/tmp/logs/${name}.log" 2>&1 || true
+          done
+          cp integration-tests/report.json /tmp/logs/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs-protocol-7
+          path: /tmp/logs/
+          retention-days: 7
+      - name: Cleanup
+        if: always()
+        run: |
+          poetry run shardctl reset -y
+          poetry run shardctl test-reset

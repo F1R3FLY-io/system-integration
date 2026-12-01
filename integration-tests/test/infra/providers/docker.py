@@ -1125,7 +1125,12 @@ class DockerProvider:
         register_fresh_shard(handles)
         # Wait for all nodes to reach Running state
         if wait_running:
-            wait_for_handles_or_archive(handles, archive_dir, self._timeouts.node_startup)
+            wait_for_handles_or_archive(
+                handles,
+                archive_dir,
+                self._timeouts.node_startup,
+                protocol_version=self._paths.protocol_version,
+            )
             try:
                 confirm_fresh_validators(boot_handle, handles[1:])
                 wait_for_deploy_queues(
@@ -1374,6 +1379,7 @@ class DockerProvider:
                 [handle],
                 self._archive_dir,
                 self._timeouts.node_startup,
+                protocol_version=self._paths.protocol_version,
             )
 
         self._active_handles.append(handle)
@@ -1495,6 +1501,7 @@ class DockerProvider:
                 [new_handle],
                 self._archive_dir,
                 self._timeouts.node_startup,
+                protocol_version=self._paths.protocol_version,
             )
 
         return new_handle
@@ -1671,6 +1678,7 @@ class DockerProvider:
                 [handle],
                 self._archive_dir,
                 self._timeouts.node_startup,
+                protocol_version=self._paths.protocol_version,
             )
             confirm_fresh_validators(bootstrap_handle, [handle])
         return handle
