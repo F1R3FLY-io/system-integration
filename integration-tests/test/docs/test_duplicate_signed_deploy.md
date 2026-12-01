@@ -15,4 +15,4 @@ A heartbeat-enabled standalone node and one pre-built deploy signed by the funde
 - The canonical block contains the deploy exactly once.
 
 ## Infrastructure used
-`Node.send_deploy`, `Node.get_block`, `provider.create_standalone`, and `wait_for_deploy_finalized`.
+`Node.submit_deploy_raw` (the node's own `DeployResponse`), `Node.get_block`, `provider.create_standalone`, and `wait_for_deploy_finalized`.

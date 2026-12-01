@@ -106,6 +106,21 @@ Each worker gets a non-overlapping host port range automatically. No coordinatio
 | `--monitor` | Sample Docker resource usage (peak memory, CPU) across all framework containers. Report embedded in `report.json`. (Docker provider only.) |
 | `--timeout-scale <f>` | Multiplier for every derived timeout. Use `1.5`–`2.0` on slow CI runners. |
 | `--readonly-history-blocks <n>` | Blocks of history built before the observer attaches in the readonly catch-up regression (default 40). Raise it to make catch-up deeper; each block costs one propose round trip. |
+| `--protocol-version <n>` | Casper protocol version the session's nodes run (default: `$F1R3FLY_PROTOCOL_VERSION`, else the version `conf/rust.conf` sets, which is 1). Another version runs the nodes from per-session copies of `conf/rust.conf` and `conf/standalone-dev.conf` with only `protocol-version` changed. Every node must report the version when it starts, or the test fails. Tests written for another protocol are deselected, not skipped; see [Protocol 7 suite](#protocol-7-suite). |
+
+---
+
+## Protocol 7 suite
+
+The shared suite (`test/full-suite.txt`) runs at protocol 1 and assumes the legacy executor. Tests written for protocol 7 carry `@pytest.mark.protocol_version(7)`, live in `test/tests/protocol7/` and are listed in `test/protocol-7-suite.txt`. Run them against a node that supports protocol 7 (f1r3node-rust `ca-canary` after PR #1118):
+
+```bash
+F1R3FLY_NODE_BINARY=/path/to/protocol-7/node \
+  poetry run pytest $(cat integration-tests/test/protocol-7-suite.txt) \
+  --protocol-version 7 --provider=subprocess
+```
+
+The copies live in a temporary `f1r3fly-protocol-<N>-*` directory, removed when the session exits. A node that reports another version fails at startup with a message that names it, so a wrong build never passes. A shard adopted with `--skip-setup` is checked the same way. CI runs it with the manual `Protocol 7 suite` workflow (`.github/workflows/protocol-7.yml`), given a protocol 7 image.
 
 ---
 
