@@ -8,7 +8,6 @@ Requires a custom --min-phlo-price setting, so cannot run on the shared shard.
 import logging
 
 import pytest
-from f1r3fly.client import F1r3flyClientException
 from f1r3fly.token_amount import parse as parse_amount
 
 from ...infra.config import NodeConfig
@@ -25,7 +24,7 @@ def test_deploy_phlo_price_too_small(provider, timeouts) -> None:
 
     1. Start standalone node with --min-phlo-price=10
     2. Verify /api/status reports minPhloPrice=10
-    3. Deploy with phlo_price=1 — rejected with error message
+    3. Deploy with phlo_price=1 — rejected by the client before it is sent
     4. Deploy with phlo_price=10 — accepted and included in block
     """
     config = NodeConfig(
@@ -43,8 +42,8 @@ def test_deploy_phlo_price_too_small(provider, timeouts) -> None:
 
         # Deploy below threshold — must be rejected
         with pytest.raises(
-            F1r3flyClientException,
-            match=r"Phlo price 1 is less than minimum price 10",
+            ValueError,
+            match=r"Phlo price is below the validator minimum of 10",
         ):
             node.deploy_string(
                 '@"phlo-price-test-reject"!(1)',

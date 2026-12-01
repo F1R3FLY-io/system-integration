@@ -183,7 +183,7 @@ def test_remote_runs_only_tests_marked_remote_shard():
     class Item:
         def __init__(self, *markers):
             self.nodeid = "test_x.py::test_x"
-            self.markers = [pytest.Mark(name, (), {}) for name in markers]
+            self.markers = [marker.mark for marker in markers]
 
         def iter_markers(self, name=None):
             return (m for m in self.markers if name is None or m.name == name)
@@ -191,7 +191,7 @@ def test_remote_runs_only_tests_marked_remote_shard():
         def add_marker(self, marker):
             self.markers.append(marker.mark)
 
-    marked, unmarked = Item("remote_shard"), Item()
+    marked, unmarked = Item(pytest.mark.remote_shard), Item()
     conftest.pytest_collection_modifyitems(Config, [marked, unmarked])
     assert not tuple(marked.iter_markers("skip"))
     (skip,) = tuple(unmarked.iter_markers("skip"))

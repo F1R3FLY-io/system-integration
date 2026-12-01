@@ -205,33 +205,6 @@ def pytest_configure(config):
     except ValueError as exc:
         raise pytest.UsageError(str(exc)) from exc
 
-    config.addinivalue_line(
-        "markers",
-        "allow_forbidden_patterns(*keys): exempt this test from named "
-        "FORBIDDEN_PATTERNS keys (e.g. 'RecordingInvalidBlock'). Use only "
-        "when the test legitimately produces the pattern as part of its "
-        "verification. See infra/log_events.py for the pattern set.",
-    )
-    config.addinivalue_line(
-        "markers",
-        "remote_shard: this test may run against an adopted shard "
-        "(--provider=remote). Every other test is skipped there, because it "
-        "would build, restart, bond on or otherwise change a shard the "
-        "harness does not own.",
-    )
-    config.addinivalue_line(
-        "markers",
-        "isolated_shard: order this test before tests that use the "
-        "session-scoped shared shard so both shards are not up at once. "
-        "Best-effort resource ordering only — correctness never depends "
-        "on it (isolated suites own dedicated shards).",
-    )
-    config.addinivalue_line(
-        "markers",
-        "opt_in(env_var, value=None): collect this test only when env_var is "
-        "set (to value, when given). Otherwise it is deselected, not skipped.",
-    )
-
 
 def _opted_in(item) -> bool:
     for marker in item.iter_markers("opt_in"):
