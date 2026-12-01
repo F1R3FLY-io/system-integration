@@ -230,6 +230,14 @@ class Node:
         """Submit a pre-built DeployDataProto. Returns deploy ID (signature hex)."""
         return self._external_client().send_deploy(deploy_proto)
 
+    def submit_deploy_raw(self, deploy_proto):
+        """Submit a pre-built DeployDataProto and return the node's own
+        ``DeployResponse``. ``send_deploy`` returns the deploy id both when the
+        node admits the deploy and when it answers "Deploy already known", so a
+        test that counts admissions needs the reply itself."""
+        client = self._external_client()
+        return client._deploy_stub.doDeploy(deploy_proto, timeout=client.timeout)
+
     def deploy_string(
         self,
         rholang_code: str,
