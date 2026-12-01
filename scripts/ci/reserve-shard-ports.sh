@@ -10,9 +10,11 @@
 # (surfaced by shardctl as "Error: Port conflict"). Reserving the span
 # closes that window for every connection opened after this step.
 #
-# The default span 40400-49000 is one contiguous range covering both users
-# (40456-40999 are reserved only to keep it contiguous). It removes ~30% of
-# the ephemeral pool: fine for a CI runner, not for a long-lived host.
+# The default span 40400-49000 is one contiguous range covering both users.
+# The P2P client of test_slash.py binds 40900-40999 (REPLY_PORTS in
+# integration-tests/test/infra/p2p_client.py); 40456-40899 are reserved only
+# to keep the span contiguous. It removes ~30% of the ephemeral pool: fine
+# for a CI runner, not for a long-lived host.
 #
 # Any reservation already present is kept: the new span is appended, not
 # substituted, so self-hosted runners that reserve ports for other tooling
