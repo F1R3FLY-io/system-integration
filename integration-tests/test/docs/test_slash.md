@@ -21,7 +21,7 @@ v1 and v2 are attackers: they propose only when the test tells them to (`--heart
 | declared hash does not match the content | v1 | refused on receipt without a log line (each judge's `block_integrity_rejected{reason="hash-mismatch"}` rises) |
 | sequence number 1000 above the previous block's | v1 | `InvalidSequenceNumber` |
 | block number not one above its parents' | v1 | `InvalidBlockNumber` |
-| block built on v1's rejected block | v2 | held by block ingest until the rejected block arrives, so never admitted (each judge's `block_ingest_held` rises, and no judge ever starts to validate the block) |
+| block built on v1's rejected block | v2 | held by block ingest until the rejected block arrives, so never admitted (each judge asks the test's P2P client for the rejected block, and no judge ever starts to validate the held block) |
 | justification from an unbonded key | v1 | `InvalidFollows` |
 | slash whose second block v1 never signed | v2 | `UnauthorizedSlashDeploy` |
 | bonds field halves the sender's stake, in a real block v1 proposes while its peers are paused (v1 then stays paused) | v1 | `InvalidBondsCache` |
@@ -36,7 +36,7 @@ Then: the chain keeps finalizing, no forged block and no slash finalizes, finali
 ### `test_equivocation_is_slashed_network_wide`
 
 1. v1 moves on, then signs a sibling of its previous block and goes quiet; only v2 receives the sibling (`IgnorableEquivocation`).
-2. v2 signs a sibling of its latest block and goes quiet; v3 first receives a block built on v2's sibling and holds it until the sibling arrives (v3's `block_ingest_held` rises and v3 does not start to validate the block), then receives the sibling (`AdmissibleEquivocation`) and only then validates the held block.
+2. v2 signs a sibling of its latest block and goes quiet; v3 first receives a block built on v2's sibling and holds it until the sibling arrives (v3 asks the test's P2P client for the sibling and does not start to validate the block), then receives the sibling (`AdmissibleEquivocation`) and only then validates the held block.
 3. v3's next block slashes v1 again; v4 and the observer reject it (`UnauthorizedSlashDeploy`, v1 has no stake left) and it never finalizes. v3 then stays silent; v4 holds the stake that keeps finalizing.
 
 After each slash: it finalizes on every running node; finalized stake and the committee agree everywhere; every honest validator still gets blocks finalized. Honest proposers that see the evidence first may each slash in parallel blocks, and the merge keeps one; no block may slash again on top of a block that already did.
@@ -61,8 +61,8 @@ v2 stays silent for 40 blocks while the others propose, then returns. Nobody is 
 
 ## Key assertions
 
-- **Verdict:** each receiving node logs `Recording invalid block <hash[:10]>... for <Variant>.` A verdict the node does not log is read from its `/metrics` (`infra/metrics.metric_value`): `block_integrity_rejected` for a hash mismatch, `block_ingest_held` for a block held until a block it cites arrives. That gauge counts every held block on the node, so the test ties it to the injected block through the node's `Block <hash[:10]>... processing started.` line: a held block is not validated until its dependency arrives.
-- **Finalized slash:** slashes are read from blocks every node has finalized (`slash_evidence`), keyed by the hashes of the two blocks their evidence names, which pyf1r3fly recomputes from the commitments.
+- **Verdict:** each receiving node logs `Recording invalid block <hash[:10]>... for <Variant>.` A hash mismatch has no log line, so the test reads `block_integrity_rejected` from the node's `/metrics` (`infra/metrics.metric_value`). A block held until a block it cites arrives has no log line either. The node asks its peers for the missing block, so the test waits for each judge to ask its P2P client for that hash. Only the injected block cites the missing block, so the request ties the verdict to the injected block. The test also checks that the node does not log `Block <hash[:10]>... processing started.` for the held block until its dependency arrives.
+- **Finalized slash:** slashes are read from blocks every node has finalized (`slash_evidence`), keyed by the hashes of the two blocks their evidence names, which pyf1r3fly recomputes from the commitments. A block that slashes the same pair of blocks twice fails the test, as does a slash on top of a block that already slashed that pair.
 - **Stake:** read from the finalized state (`readonly.pos.get_bonds()`). A block's `bonds` field is the committee at its finalized floor and does not show its own slash.
 - **Committee:** the bonds field of a block every node has finalized, identical on every node.
 - **Hash:** every fetched block must hash with pyf1r3fly's `gen_block_hash_from_block` to its own `blockHash`.
@@ -70,7 +70,7 @@ v2 stays silent for 40 blocks while the others propose, then returns. Nobody is 
 
 ## Infrastructure used
 
-- `infra/p2p_client.py`: `NodeClient` handshakes for the node's network and chain identity, fetches blocks and pushes forged ones; `slash_evidence` lists the block-hash pair each of a block's slashes proves.
+- `infra/p2p_client.py`: `NodeClient` handshakes for the node's network and chain identity, fetches blocks, pushes forged ones and waits for a node to request a block. It fails at once when a node refuses a message instead of acknowledging it. `slash_evidence` lists the block-hash pair each of a block's slashes proves.
 - `Node.p2p_address()`, `Node.tls_certificate()`, `Node.p2p_reply_host`, implemented by each provider.
 - `ShardConfig.extra_wallets` funds validator 4's vault, which the default genesis wallets leave empty.
 - `@pytest.mark.allow_forbidden_patterns(...)` per test, allowing exactly the log patterns its forgeries provoke.

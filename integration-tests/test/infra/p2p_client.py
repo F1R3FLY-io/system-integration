@@ -60,6 +60,15 @@ class P2PTimeoutError(Exception):
         self.node = node
 
 
+class P2PRejectedError(Exception):
+    """A node answered a message with an error instead of an acknowledgment."""
+
+    def __init__(self, kind: str, node: Node, error: str):
+        super().__init__(f"{node.name} refused {kind}: {error}")
+        self.node = node
+        self.error = error
+
+
 def _node_id(public_key: ec.EllipticCurvePublicKey) -> bytes:
     """The node ID a TLS key stands for: the last 20 bytes of
     ``keccak(x || y)`` of its secp256r1 public key."""
@@ -132,23 +141,24 @@ def _decode(type_id: str, content: bytes) -> object:
 
 
 class _Inbox:
-    """Messages received from nodes, taken by the first waiter they match."""
+    """Messages received from nodes, each with its sender's node ID, taken by
+    the first waiter they match."""
 
     def __init__(self) -> None:
-        self._items: List[Tuple[str, object]] = []
+        self._items: List[Tuple[str, bytes, object]] = []
         self._condition = threading.Condition()
 
-    def put(self, type_id: str, message: object) -> None:
+    def put(self, type_id: str, sender: bytes, message: object) -> None:
         with self._condition:
-            self._items.append((type_id, message))
+            self._items.append((type_id, sender, message))
             self._condition.notify_all()
 
-    def take(self, matches: Callable[[str, object], bool], timeout: float) -> object:
+    def take(self, matches: Callable[[str, bytes, object], bool], timeout: float) -> object:
         deadline = time.monotonic() + timeout
         with self._condition:
             while True:
-                for index, (type_id, message) in enumerate(self._items):
-                    if matches(type_id, message):
+                for index, (type_id, sender, message) in enumerate(self._items):
+                    if matches(type_id, sender, message):
                         del self._items[index]
                         return message
                 remaining = deadline - time.monotonic()
@@ -166,11 +176,12 @@ class _TransportServer(TransportLayerServicer):
     def Send(self, request: TLRequest, context: grpc.ServicerContext) -> TLResponse:  # noqa: N802
         protocol = request.protocol
         kind = protocol.WhichOneof("message")
+        sender = protocol.header.sender.id
         if kind == "packet":
             packet = protocol.packet
-            self._inbox.put(packet.typeId, _decode(packet.typeId, packet.content))
+            self._inbox.put(packet.typeId, sender, _decode(packet.typeId, packet.content))
         elif kind == "protocol_handshake_response":
-            self._inbox.put(_HANDSHAKE_RESPONSE, protocol.header)
+            self._inbox.put(_HANDSHAKE_RESPONSE, sender, protocol.header)
         return TLResponse(ack=Ack(header=self._header))
 
     def Stream(  # noqa: N802
@@ -198,7 +209,7 @@ class _TransportServer(TransportLayerServicer):
                     f"header says {header.contentLength}".encode()
                 )
             )
-        self._inbox.put(header.typeId, _decode(header.typeId, content))
+        self._inbox.put(header.typeId, header.sender.id, _decode(header.typeId, content))
         return TLResponse(ack=Ack(header=self._header))
 
 
@@ -246,13 +257,32 @@ class NodeClient:
         self._send_packet(Packet(typeId="BlockRequest", content=request.SerializeToString()), peer)
         try:
             block = self._inbox.take(
-                lambda type_id, message: type_id == "BlockMessage" and message.blockHash == wanted,
+                lambda type_id, _, message: (
+                    type_id == "BlockMessage" and message.blockHash == wanted
+                ),
                 self._receive_timeout,
             )
         except TimeoutError as e:
             raise P2PTimeoutError(f"block {block_hash}", peer) from e
         assert isinstance(block, BlockMessage)
         return block
+
+    def await_block_request(self, block_hash: bytes, peer: Node, timeout: float) -> None:
+        """Wait until ``peer`` asks this client for ``block_hash``. A node
+        asks its peers for a block it lacks, either directly
+        (``BlockRequest``) or by broadcast (``HasBlockRequest``)."""
+        peer_id = self._peer_node_id(peer)
+        try:
+            self._inbox.take(
+                lambda type_id, sender, message: (
+                    type_id in ("BlockRequest", "HasBlockRequest")
+                    and sender == peer_id
+                    and message.hash == block_hash
+                ),
+                timeout,
+            )
+        except TimeoutError as e:
+            raise P2PTimeoutError(f"a request for block {block_hash.hex()[:10]}", peer) from e
 
     def stop(self) -> None:
         for channel in self._channels.values():
@@ -274,9 +304,7 @@ class NodeClient:
             self._send(Protocol(header=header, protocol_handshake=handshake), peer)
             try:
                 response = self._inbox.take(
-                    lambda type_id, message: (
-                        type_id == _HANDSHAKE_RESPONSE and message.sender.id == peer_id
-                    ),
+                    lambda type_id, sender, _: type_id == _HANDSHAKE_RESPONSE and sender == peer_id,
                     self._receive_timeout,
                 )
             except TimeoutError as e:
@@ -286,9 +314,15 @@ class NodeClient:
         return self._identities[address]
 
     def _send(self, protocol: Protocol, peer: Node) -> None:
-        TransportLayerStub(self._channel_to(peer)).Send(
+        """Send ``protocol`` to ``peer`` and require an acknowledgment. A node
+        refuses a message (for example, when its inbound queue is full) with
+        an error inside a successful gRPC reply."""
+        response = TransportLayerStub(self._channel_to(peer)).Send(
             TLRequest(protocol=protocol), timeout=self._receive_timeout
         )
+        if response.WhichOneof("payload") != "ack":
+            error = response.internalServerError.error.decode(errors="replace")
+            raise P2PRejectedError(protocol.WhichOneof("message"), peer, error or "no reply")
 
     def _channel_to(self, peer: Node) -> grpc.Channel:
         """One TLS channel per peer address, reused for every message to it."""

@@ -314,11 +314,18 @@ def _hash_mismatches(node: Node) -> float:
     return metric_value(node, "block_integrity_rejected", {"reason": "hash-mismatch"})
 
 
-def _held(node: Node) -> float:
-    """Blocks ``node`` holds until a block they cite arrives. The node records
-    no log line for these. The gauge counts every held block, so a rise does
-    not identify one block: pair it with ``_processing`` for that block."""
-    return metric_value(node, "block_ingest_held")
+def _inject_held(
+    client: NodeClient, block: BlockMessage, receivers, dependency: bytes, timeouts
+) -> None:
+    """Send ``block`` to every receiver and wait for each to ask for
+    ``dependency``, a block that only ``block`` cites. A node holds a block
+    whose dependency it lacks and asks its peers for that dependency, and it
+    records no log line for the block. The request names the dependency's
+    hash, so it shows that the node holds this block and did not drop it."""
+    for node in receivers:
+        client.send_block(block, node)
+    for node in receivers:
+        client.await_block_request(dependency, node, timeouts.command)
 
 
 def _inject(client: NodeClient, block: BlockMessage, receivers, verdict: re.Pattern, timeouts):
@@ -381,7 +388,13 @@ def _finalized_slashes(client: NodeClient, ro: Node, since: int) -> Dict[Evidenc
         for info in infos:
             if not ro.is_finalized(info.blockHash):
                 continue
-            for evidence in slash_evidence(_fetch(client, info.blockHash, ro)):
+            evidences = slash_evidence(_fetch(client, info.blockHash, ro))
+            pairs = [tuple(sorted(evidence)) for evidence in evidences]
+            repeated = {pair for pair in pairs if pairs.count(pair) > 1}
+            assert not repeated, (
+                f"block {info.blockHash[:10]} slashes the same blocks more than once: {repeated}"
+            )
+            for evidence in evidences:
                 slashes.setdefault(evidence, []).append(info.blockHash)
     return slashes
 
@@ -516,17 +529,20 @@ class _Attack:
     held: List[Tuple[bytes, List[Node]]] = field(default_factory=list)
     rejected_v1: Optional[bytes] = None
 
-    def offence(self, name: str, block: BlockMessage, sender, verdict) -> bytes:
+    def offence(
+        self, name: str, block: BlockMessage, sender, verdict, awaits: Optional[bytes] = None
+    ) -> bytes:
         """Seal ``block`` as ``sender`` and send it to the sender's judges.
         ``verdict`` maps the block's hash to the log line each judge records,
-        or is ``None`` for a block each judge holds until a block it cites
-        arrives. A judge the test has paused does not take part."""
+        or is ``None`` for a block each judge holds until ``awaits``, a block
+        it cites, arrives. A judge the test has paused does not take part."""
         block_hash = _seal(block, sender)
         judges = self.v1_judges if sender is VALIDATOR1_ID else self.v2_judges
         judges = [node for node in judges if node not in self.paused]
         logging.info("offence %s: %s", name, block_hash.hex()[:10])
         if verdict is None:
-            _inject_counted(self.client, block, judges, _held, "holding the block", self.timeouts)
+            assert awaits is not None, f"{name}: a held block needs the block it waits for"
+            _inject_held(self.client, block, judges, awaits, self.timeouts)
             self.held.append((block_hash, judges))
         else:
             _inject(self.client, block, judges, verdict(block_hash), self.timeouts)
@@ -575,7 +591,9 @@ def _builds_on_rejected(attack: _Attack) -> None:
     for justification in block.justifications:
         if justification.validator.hex() == VALIDATOR1_ID.public_hex:
             justification.latestBlockHash = attack.rejected_v1
-    attack.offence("building on a rejected block", block, VALIDATOR2_ID, None)
+    attack.offence(
+        "building on a rejected block", block, VALIDATOR2_ID, None, awaits=attack.rejected_v1
+    )
 
 
 def _unbonded_justification(attack: _Attack) -> None:
@@ -821,9 +839,7 @@ def test_equivocation_is_slashed_network_wide(provider, timeouts) -> None:
             )
             child = _next_block(sibling2, VALIDATOR2_ID)
             child_hash = _seal(child, VALIDATOR2_ID)
-            _inject_counted(
-                client, child, [v3], _held, "holding a block whose parent it lacks", timeouts
-            )
+            _inject_held(client, child, [v3], sibling2.blockHash, timeouts)
             _assert_never_processed([v3], child_hash)
             _inject(
                 client,
