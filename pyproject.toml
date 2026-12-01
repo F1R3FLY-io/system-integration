@@ -26,10 +26,9 @@ pytest-json = "*"
 pytest-xdist = "*"
 typing-extensions = "*"
 urllib3 = ">=1.24.2"
-ecdsa = "*"
 eth-hash = { version = "*", extras = ["pycryptodome"] }
 pycryptodome = "*"
-pyf1r3fly = { git = "https://github.com/F1R3FLY-io/pyf1r3fly.git", rev = "4461d72cce9fcd10ff27293fe28a4fb1330d1ece" }
+pyf1r3fly = { git = "https://github.com/F1R3FLY-io/pyf1r3fly.git", rev = "f47c4e50e584f4f1b13acf8422dc5a50cf4544cc" }
 requests = "*"
 pytest-timeout = "^2.4.0"
 pytest-instafail = "^0.5.0"

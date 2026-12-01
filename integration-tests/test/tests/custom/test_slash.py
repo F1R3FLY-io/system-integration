@@ -386,9 +386,16 @@ def _finalized_slashes(client: NodeClient, ro: Node, since: int) -> Dict[Evidenc
     return slashes
 
 
+def _staked(bonds: Dict[str, int]) -> Dict[str, int]:
+    return {key: stake for key, stake in bonds.items() if stake > 0}
+
+
 def _await_finalized_stake(ro: Node, expected: Dict[str, int], timeouts, label: str) -> None:
+    """Finalized stake equals ``expected``. A slashed validator's bond is 0 on
+    node ``dev`` and absent after f1r3node-rust PR #1118, so the check
+    ignores zero-stake entries."""
     poll_until(
-        predicate=lambda: True if ro.pos.get_bonds() == expected else None,
+        predicate=lambda: True if _staked(ro.pos.get_bonds()) == _staked(expected) else None,
         timeout=timeouts.finalization * 5,
         interval=timeouts.poll_interval,
         description=f"finalized stake {label}",
@@ -447,7 +454,7 @@ def _assert_slashed_once_everywhere(
     for block_hash in blocks:
         assert_block_finalized_on_all_nodes(nodes, block_hash, timeout=timeouts.finalization * 5)
     _await_finalized_stake(ro, expected_stake, timeouts, f"after slashing {offender.name}")
-    _assert_committee_agreed(nodes, {k: v for k, v in expected_stake.items() if v > 0}, timeouts)
+    _assert_committee_agreed(nodes, _staked(expected_stake), timeouts)
     settled = assert_chain_advances(
         nodes,
         ro.last_finalized_block().blockInfo.blockNumber + 10,
