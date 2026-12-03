@@ -500,14 +500,15 @@ def _assert_slashed_once_everywhere(
     scan_error: Optional[Exception] = None
     try:
         reissues = _reissues(client, ro, evidence, since)
+        on_ancestor = [h[:10] for h, ancestor in reissues if ancestor is not None]
+        if on_ancestor:
+            _REISSUES_SEEN.append(f"{offender.name} slashed again in {on_ancestor}")
         rejections = {node.name: rejected_slash_carriers(node.iter_log_lines()) for node in nodes}
         classified = classify_reissues(reissues, [c for cs in rejections.values() for c in cs])
         report = (
             f"reissue data for {offender.name}: {classified.summary()}; merge rejections "
             f"per node {dict((name, len(cs)) for name, cs in rejections.items())}"
         )
-        if classified.on_ancestor:
-            _REISSUES_SEEN.append(report)
     except Exception as exc:
         scan_error = exc
         report = f"reissue data for {offender.name} unavailable: {type(exc).__name__}: {exc}"
@@ -581,29 +582,42 @@ def _assert_epoch_invariants(
         f"boundaries {boundaries} above #{slashed_at} up to #{top.blockNumber} miss #{target}"
     )
 
+    windows = [
+        (low, min(low + _HEIGHT_PAGE - 1, top.blockNumber))
+        for low in range(slashed_at, top.blockNumber + 1, _HEIGHT_PAGE)
+    ]
+    expected = {
+        info.blockHash: info.blockNumber
+        for low, high in windows
+        for info in ro.get_blocks_by_heights(low, high)
+        if ro.is_finalized(info.blockHash)
+    }
+    assert set(expected.values()) >= set(range(slashed_at, top.blockNumber + 1)), (
+        f"the observer has no finalized block at heights "
+        f"{sorted(set(range(slashed_at, top.blockNumber + 1)) - set(expected.values()))}"
+    )
     listed, unchecked = [], []
     for node in nodes:
-        checked: Set[int] = set()
-        for low in range(slashed_at, top.blockNumber + 1, _HEIGHT_PAGE):
-            high = min(low + _HEIGHT_PAGE - 1, top.blockNumber)
+        checked: Set[str] = set()
+        for low, high in windows:
             for info in node.get_blocks_by_heights(low, high):
                 if not node.is_finalized(info.blockHash):
                     continue
-                checked.add(info.blockNumber)
+                checked.add(info.blockHash)
                 bonds = node.get_block(info.blockHash).blockInfo.bonds
                 zero = zero_stake_members({b.validator: token_amount.parse(b.stake) for b in bonds})
                 if zero:
                     listed.append(f"{node.name} #{info.blockNumber} {info.blockHash[:10]}: {zero}")
-        missing = set(range(slashed_at, top.blockNumber + 1)) - checked
+        missing = sorted((expected[h], h[:10]) for h in set(expected) - checked)
         if missing:
-            unchecked.append(f"{node.name}: {sorted(missing)}")
+            unchecked.append(f"{node.name}: {missing}")
     assert not listed, (
         f"finalized blocks list validators without stake after slashing {offender.name} "
         f"(epoch length {epoch_length}, boundaries {boundaries}): {listed}"
     )
     assert not unchecked, (
-        f"the committee scan after slashing {offender.name} found no finalized block "
-        f"at these heights: {unchecked}"
+        f"the committee scan after slashing {offender.name} missed blocks that the "
+        f"observer finalized: {unchecked}"
     )
 
     coop = par_as_string(ro.pos.get_coop_vault()[1])

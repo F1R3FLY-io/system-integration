@@ -125,17 +125,17 @@ def test_slashes_without_a_slashing_ancestor_are_not_reissues():
     assert (result.total, result.on_ancestor, result.rejected) == (2, 0, [])
 
 
-def test_a_slash_on_a_rejected_ancestor_is_a_reissue_after_a_merge_rejection():
+def test_a_slash_on_a_rejected_ancestor_is_unknown():
     result = classify_reissues([(A, None), (B, A)], [A[:16]])
     assert result.rejected == [A[:10]]
-    assert result.after_rejection == [B[:10]]
+    assert result.unknown == [B[:10]]
     assert result.duplicates == []
     assert result.on_ancestor == 1
 
 
 def test_a_slash_on_an_ancestor_that_took_effect_is_a_duplicate():
     result = classify_reissues([(A, None), (C, A), (D, B)], [B[:16]])
-    assert result.after_rejection == [D[:10]]
+    assert result.unknown == [D[:10]]
     assert result.duplicates == [C[:10]]
     assert result.on_ancestor == 2
 
@@ -143,5 +143,6 @@ def test_a_slash_on_an_ancestor_that_took_effect_is_a_duplicate():
 def test_the_summary_names_each_class():
     summary = classify_reissues([(A, None), (B, A)], [A[:16]]).summary()
     assert "1 rejected by a merge" in summary
+    assert "1 unknown" in summary
     assert "1 on a slashing ancestor" in summary
     assert B[:10] in summary

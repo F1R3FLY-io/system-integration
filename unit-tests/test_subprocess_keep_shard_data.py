@@ -85,3 +85,23 @@ def test_the_request_applies_to_one_shard_only(tmp_path, monkeypatch):
     provider.destroy_shard(second)
     assert not any(h.data_dir.exists() for h in second)
     assert len(list(provider._archive_dir.glob("shard*/*-data"))) == len(second)
+
+
+def test_a_failed_move_does_not_stop_the_teardown(tmp_path, monkeypatch):
+    provider = _provider(tmp_path, monkeypatch)
+    handles = _shard(provider)
+    failing = handles[0].name
+    move = subprocess_mod.shutil.move
+
+    def flaky_move(src, dst):
+        if Path(dst).name == f"{failing}-data":
+            raise OSError("disk full")
+        return move(src, dst)
+
+    monkeypatch.setattr(subprocess_mod.shutil, "move", flaky_move)
+    provider.keep_data_of_next_shard("reissue seen")
+    provider.destroy_shard(handles)
+    kept = {p.name for p in provider._archive_dir.glob("shard*/*-data")}
+    assert kept == {f"{h.name}-data" for h in handles[1:]}
+    assert handles[0].data_dir.exists()
+    assert provider.active_handles == []

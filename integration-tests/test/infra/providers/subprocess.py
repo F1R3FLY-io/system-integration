@@ -901,6 +901,21 @@ class SubprocessProvider:
         """
         self._keep_data_reason = reason
 
+    @staticmethod
+    def _keep_data(handle: SubprocessNodeHandle, target: Path) -> None:
+        try:
+            handle.stop()
+            shutil.move(str(handle.data_dir), str(target))
+        except Exception as exc:
+            logger.warning(
+                "Could not keep the data of %s at %s (%s: %s); it stays at %s",
+                handle.name,
+                target,
+                type(exc).__name__,
+                exc,
+                handle.data_dir,
+            )
+
     def destroy_shard(self, handles: Sequence[SubprocessNodeHandle]) -> None:
         keep, self._keep_data_reason = self._keep_data_reason, None
         # Snapshot logs into the retired bucket before the handles are
@@ -944,8 +959,7 @@ class SubprocessProvider:
                 if keep is None:
                     h.remove()
                 else:
-                    h.stop()
-                    shutil.move(str(h.data_dir), str(archive_dir / f"{h.name}-data"))
+                    self._keep_data(h, archive_dir / f"{h.name}-data")
             finally:
                 if h in self._active_handles:
                     self._active_handles.remove(h)

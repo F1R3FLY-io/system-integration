@@ -82,19 +82,19 @@ class Reissues:
 
     total: int
     rejected: List[str]
-    after_rejection: List[str]
+    unknown: List[str]
     duplicates: List[str]
 
     @property
     def on_ancestor(self) -> int:
-        return len(self.after_rejection) + len(self.duplicates)
+        return len(self.unknown) + len(self.duplicates)
 
     def summary(self) -> str:
         return (
-            f"{self.total} finalized slash deploy(s), {len(self.rejected)} rejected by a merge, "
-            f"{self.on_ancestor} on a slashing ancestor ({len(self.after_rejection)} after "
-            f"a merge rejection {self.after_rejection}, {len(self.duplicates)} after the "
-            f"slash took effect {self.duplicates})"
+            f"{self.total} finalized slash deploy(s), {len(self.rejected)} rejected by a merge "
+            f"{self.rejected}, {self.on_ancestor} on a slashing ancestor ({len(self.duplicates)} "
+            f"after the slash took effect {self.duplicates}, {len(self.unknown)} unknown "
+            f"{self.unknown})"
         )
 
 
@@ -104,20 +104,21 @@ def classify_reissues(
     """Classify each finalized slashing block, given as ``(block hash, its
     slashing ancestor or None)``, against the merge rejections.
 
-    A block on a slashing ancestor whose slash a merge rejected reissues that
-    slash. A block on a slashing ancestor whose slash took effect is a
-    duplicate.
+    If no merge rejected the ancestor's slash, every merge kept it, so the
+    block's pre-state already had the slash: the block is a duplicate. If a
+    merge rejected it, the log does not name that merge, so the block's
+    pre-state is not known: the block is unknown.
     """
     rejected = {prefix[:16] for prefix in rejected_carriers}
-    after_rejection, duplicates = [], []
+    unknown, duplicates = [], []
     for block_hash, ancestor in slashing:
         if ancestor is None:
             continue
-        target = after_rejection if ancestor[:16] in rejected else duplicates
+        target = unknown if ancestor[:16] in rejected else duplicates
         target.append(block_hash[:10])
     return Reissues(
         total=len(slashing),
         rejected=[block_hash[:10] for block_hash, _ in slashing if block_hash[:16] in rejected],
-        after_rejection=after_rejection,
+        unknown=unknown,
         duplicates=duplicates,
     )
