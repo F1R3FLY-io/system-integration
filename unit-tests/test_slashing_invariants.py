@@ -16,6 +16,7 @@ from test.infra.slashing import (  # noqa: E402
     merge_rejections,
     moved_once,
     pre_state_stake,
+    record_pre_state_stakes,
     zero_stake_members,
 )
 
@@ -150,7 +151,7 @@ def test_slashes_without_a_slashing_ancestor_are_not_reissues():
 
 def test_a_slash_on_an_ancestor_that_no_merge_rejected_is_a_duplicate():
     result = classify_reissues([(A, None), (B, A)], {B: [A]}, [_rejection(C)])
-    assert result.duplicates == [B[:10]]
+    assert result.no_rejection_logged == [B[:10]]
     assert result.on_ancestor == 1
 
 
@@ -169,7 +170,7 @@ def test_a_rejection_by_the_merge_of_the_blocks_parents_is_after_a_merge_rejecti
 def test_a_merge_of_other_parents_does_not_explain_a_reissue():
     result = classify_reissues([(A, None), (B, A)], {B: [C, D]}, [_rejection(A, [C, A])])
     assert result.unknown == [B[:10]]
-    assert result.duplicates == []
+    assert result.no_rejection_logged == []
 
 
 def test_an_earlier_rejection_and_another_parent_set_is_unknown_not_a_duplicate():
@@ -179,7 +180,7 @@ def test_an_earlier_rejection_and_another_parent_set_is_unknown_not_a_duplicate(
         [_rejection(A, [A, C]), _rejection(C, [D, E])],
     )
     assert result.unknown == [B[:10]]
-    assert result.duplicates == []
+    assert result.no_rejection_logged == []
 
 
 def test_a_block_with_one_parent_stays_unknown():
@@ -270,3 +271,47 @@ def test_an_offender_missing_from_the_pre_state_bonds_has_no_stake(monkeypatch):
 def test_a_failed_pre_state_read_gives_its_error():
     stake = pre_state_stake(_Client(RuntimeError("block not found")), "aa11", REISSUE)
     assert stake == "RuntimeError: block not found"
+
+
+class _Flaky:
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.read = []
+
+    def exploratory_deploy(self, term, block_hash, **options):
+        self.read.append(block_hash)
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return [answer]
+
+
+def test_a_failed_pre_state_read_is_read_again(monkeypatch):
+    monkeypatch.setattr("f1r3fly.par.par_as_map", lambda par: par)
+    client = _Flaky([RuntimeError("deadline exceeded"), {"aa11": "100"}])
+    stakes = {}
+    record_pre_state_stakes(client, "aa11", [(REISSUE, FIRST_SLASH)], stakes)
+    assert stakes == {REISSUE: "RuntimeError: deadline exceeded"}
+    record_pre_state_stakes(client, "aa11", [(REISSUE, FIRST_SLASH)], stakes)
+    assert stakes == {REISSUE: 100}
+
+
+def test_a_pre_state_stake_that_was_read_is_kept(monkeypatch):
+    monkeypatch.setattr("f1r3fly.par.par_as_map", lambda par: par)
+    client = _Flaky([])
+    stakes = {REISSUE: 100}
+    record_pre_state_stakes(client, "aa11", [(REISSUE, FIRST_SLASH)], stakes)
+    assert stakes == {REISSUE: 100} and client.read == []
+
+
+def test_a_block_without_a_slashing_ancestor_gets_no_pre_state_read():
+    client = _Flaky([])
+    stakes = {}
+    record_pre_state_stakes(client, "aa11", [(FIRST_SLASH, None)], stakes)
+    assert stakes == {} and client.read == []
+
+
+def test_the_summary_does_not_say_that_an_unlogged_slash_took_effect():
+    summary = classify_reissues([(FIRST_SLASH, None), (REISSUE, FIRST_SLASH)], {}, []).summary()
+    assert "with no rejection logged ['40f379314e']" in summary
+    assert "took effect" not in summary

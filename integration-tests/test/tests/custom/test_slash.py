@@ -65,7 +65,7 @@ from ...infra.slashing import (
     epoch_boundaries,
     merge_rejections,
     moved_once,
-    pre_state_stake,
+    record_pre_state_stakes,
     zero_stake_members,
 )
 from ...infra.types import ValidatorIdentity
@@ -489,8 +489,18 @@ def _assert_slashed_once_everywhere(
     _await_finalized_stake(ro, expected_stake, timeouts, f"after slashing {offender.name}")
     _assert_committee_agreed(nodes, _staked(expected_stake), timeouts)
     pre_state_stakes: Dict[str, Union[int, str]] = {}
+    noted: List[str] = []
+    early: Optional[List[Tuple[str, Optional[str]]]] = None
     try:
-        _read_pre_state_stakes(client, ro, offender, evidence, since, pre_state_stakes)
+        early = _reissues(client, ro, evidence, since)
+        _note_reissues(offender, early, noted)
+        record_pre_state_stakes(ro.pos.client, offender.public_hex, early, pre_state_stakes)
+        if pre_state_stakes:
+            logging.info(
+                "%s stake in the pre-state of each reissue: %s",
+                offender.name,
+                _short(pre_state_stakes),
+            )
     except Exception as exc:
         logging.warning("early reissue scan for %s failed: %s", offender.name, exc)
     settled = assert_chain_advances(
@@ -504,14 +514,15 @@ def _assert_slashed_once_everywhere(
         _assert_epoch_invariants(client, ro, nodes, offender, blocks, timeouts)
     except AssertionError as exc:
         failure = exc
-    reissues: List[Tuple[str, Optional[str]]] = []
+    reissues: List[Tuple[str, Optional[str]]] = early or []
     scan_error: Optional[Exception] = None
     try:
         reissues = _reissues(client, ro, evidence, since)
-        on_ancestor = [h[:10] for h, ancestor in reissues if ancestor is not None]
-        if on_ancestor:
-            _REISSUES_SEEN.append(f"{offender.name} slashed again in {on_ancestor}")
-        _record_pre_state_stakes(ro, offender, reissues, pre_state_stakes)
+        _note_reissues(offender, reissues, noted)
+    except Exception as exc:
+        scan_error = exc
+    record_pre_state_stakes(ro.pos.client, offender.public_hex, reissues, pre_state_stakes)
+    try:
         rejections = {node.name: merge_rejections(node.iter_log_lines()) for node in nodes}
         parents = {
             block_hash: [p.hex() for p in _fetch(client, block_hash, ro).header.parentsHashList]
@@ -521,53 +532,53 @@ def _assert_slashed_once_everywhere(
         classified = classify_reissues(
             reissues, parents, [r for rs in rejections.values() for r in rs]
         )
-        report = (
-            f"reissue data for {offender.name}: {classified.summary()}; offender stake in "
-            f"the pre-state {dict((h[:10], s) for h, s in pre_state_stakes.items())}; merge "
-            f"rejections per node {dict((name, len(cs)) for name, cs in rejections.items())}"
+        data = (
+            f"{classified.summary()}; merge rejections per node "
+            f"{dict((name, len(cs)) for name, cs in rejections.items())}"
         )
     except Exception as exc:
-        scan_error = exc
-        report = f"reissue data for {offender.name} unavailable: {type(exc).__name__}: {exc}"
+        data = f"merge data unavailable: {type(exc).__name__}: {exc}"
+    report = (
+        f"reissue data for {offender.name}: offender stake in the pre-state "
+        f"{_short(pre_state_stakes)}; {data}"
+    )
+    if scan_error is not None:
+        report += (
+            f"; the last reissue scan failed ({type(scan_error).__name__}: {scan_error}), "
+            f"so the data is from the scan made right after the slash finalized"
+        )
     logging.info(report)
     if failure is not None:
         raise AssertionError(f"{failure}; {report}") from failure
-    if scan_error is not None:
-        raise scan_error
+    if scan_error is not None and early is None:
+        raise AssertionError(f"no reissue scan succeeded; {report}") from scan_error
     on_top = [f"{h[:10]} on top of {a[:10]}" for h, a in reissues if a is not None]
     assert_reissues_allowed(
         pre_state_stakes,
         f"{offender.name} was slashed again ({', '.join(on_top)}), "
         f"finalized up to #{settled}; {report}",
     )
+    for note in noted:
+        _REISSUES_SEEN.remove(note)
 
 
-def _read_pre_state_stakes(
-    client: NodeClient,
-    ro: Node,
-    offender,
-    evidence: Evidence,
-    since: int,
-    stakes: Dict[str, Union[int, str]],
+def _short(stakes: Dict[str, Union[int, str]]) -> Dict[str, Union[int, str]]:
+    return {block_hash[:10]: stake for block_hash, stake in stakes.items()}
+
+
+def _note_reissues(
+    offender, reissues: Sequence[Tuple[str, Optional[str]]], noted: List[str]
 ) -> None:
-    """Record the offender's pre-state stake for each reissue finalized so
-    far. Block-store GC can delete the body of a block that is deeper than
-    about 35 blocks below the finalized floor, so the suite reads each
-    pre-state as soon as it finds the reissue."""
-    _record_pre_state_stakes(ro, offender, _reissues(client, ro, evidence, since), stakes)
-
-
-def _record_pre_state_stakes(
-    ro: Node,
-    offender,
-    reissues: Sequence[Tuple[str, Optional[str]]],
-    stakes: Dict[str, Union[int, str]],
-) -> None:
-    """Add the pre-state stake of each reissue in ``reissues`` that
-    ``stakes`` does not have yet."""
-    for block_hash, ancestor in reissues:
-        if ancestor is not None and block_hash not in stakes:
-            stakes[block_hash] = pre_state_stake(ro.pos.client, offender.public_hex, block_hash)
+    """Ask to keep the shard's data when a block slashes ``offender`` on a
+    slashing ancestor. The request stays if the test then fails. A test that
+    passes removes it."""
+    on_ancestor = [h[:10] for h, ancestor in reissues if ancestor is not None]
+    for note in noted:
+        _REISSUES_SEEN.remove(note)
+    noted.clear()
+    if on_ancestor:
+        noted.append(f"{offender.name} slashed again in {on_ancestor}")
+        _REISSUES_SEEN.extend(noted)
 
 
 def _reissues(

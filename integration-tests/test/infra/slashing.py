@@ -104,19 +104,19 @@ class Reissues:
     total: int
     rejected: List[str]
     after_rejection: List[str]
-    duplicates: List[str]
+    no_rejection_logged: List[str]
     unknown: List[str]
 
     @property
     def on_ancestor(self) -> int:
-        return len(self.after_rejection) + len(self.duplicates) + len(self.unknown)
+        return len(self.after_rejection) + len(self.no_rejection_logged) + len(self.unknown)
 
     def summary(self) -> str:
         return (
             f"{self.total} finalized slash deploy(s), {len(self.rejected)} rejected by a merge "
             f"{self.rejected}, {self.on_ancestor} on a slashing ancestor "
             f"({len(self.after_rejection)} after a merge rejection {self.after_rejection}, "
-            f"{len(self.duplicates)} after the slash took effect {self.duplicates}, "
+            f"{len(self.no_rejection_logged)} with no rejection logged {self.no_rejection_logged}, "
             f"{len(self.unknown)} unknown {self.unknown})"
         )
 
@@ -136,6 +136,20 @@ def pre_state_stake(client, offender_hex: str, block_hash: str) -> Union[int, st
         return int(par_as_map(result[0]).get(offender_hex, 0))
     except Exception as exc:
         return f"{type(exc).__name__}: {exc}"
+
+
+def record_pre_state_stakes(
+    client,
+    offender_hex: str,
+    reissues: Sequence[Tuple[str, Optional[str]]],
+    stakes: Dict[str, Union[int, str]],
+) -> None:
+    """Add to ``stakes`` the pre-state stake of each block in ``reissues``
+    that has a slashing ancestor. A block whose earlier read failed is read
+    again. A stake that was read is kept."""
+    for block_hash, ancestor in reissues:
+        if ancestor is not None and not isinstance(stakes.get(block_hash), int):
+            stakes[block_hash] = pre_state_stake(client, offender_hex, block_hash)
 
 
 def assert_reissues_allowed(pre_state_stakes: Mapping[str, Union[int, str]], context: str) -> None:
@@ -176,8 +190,9 @@ def classify_reissues(
 
     - After a merge rejection: the merge of the block's parents rejected the
       ancestor's slash. The node logs this only with the parents of the merge.
-    - After the slash took effect: no merge rejected the ancestor's slash.
-      The pre-state had the slash, so the proposer slashed again.
+    - No rejection logged: no log line rejects the ancestor's slash. This
+      does not show that the pre-state had the slash, because a cached
+      merge logs nothing.
     - Unknown: a merge rejected the ancestor's slash, and the log does not
       show whether this block's pre-state had it. A merge of other parents
       logs nothing when a parent's own pre-state already lacked the slash,
@@ -185,13 +200,13 @@ def classify_reissues(
       slash took effect.
     """
     rejected = {prefix[:16] for r in rejections for prefix in r.carriers}
-    after_rejection, duplicates, unknown = [], [], []
+    after_rejection, no_rejection_logged, unknown = [], [], []
     for block_hash, ancestor in slashing:
         if ancestor is None:
             continue
         label = block_hash[:10]
         if ancestor[:16] not in rejected:
-            duplicates.append(label)
+            no_rejection_logged.append(label)
             continue
         own = frozenset(p[:16] for p in parents.get(block_hash, ()))
         if any(r.parents == own and ancestor[:16] in r.carriers for r in rejections):
@@ -202,6 +217,6 @@ def classify_reissues(
         total=len(slashing),
         rejected=[block_hash[:10] for block_hash, _ in slashing if block_hash[:16] in rejected],
         after_rejection=after_rejection,
-        duplicates=duplicates,
+        no_rejection_logged=no_rejection_logged,
         unknown=unknown,
     )
