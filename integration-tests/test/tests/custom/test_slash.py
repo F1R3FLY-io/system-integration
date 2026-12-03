@@ -60,6 +60,7 @@ from ...infra.polling import poll_until, wait_for_block_visible, wait_for_log_ma
 from ...infra.providers.docker import DockerProvider
 from ...infra.shard import Shard
 from ...infra.slashing import (
+    assert_reissues_allowed,
     classify_reissues,
     epoch_boundaries,
     merge_rejections,
@@ -524,11 +525,12 @@ def _assert_slashed_once_everywhere(
         raise AssertionError(f"{failure}; {report}") from failure
     if scan_error is not None:
         raise scan_error
-    for block_hash, repeated in reissues:
-        assert repeated is None, (
-            f"{offender.name} was slashed again in {block_hash[:10]} on top of "
-            f"{repeated[:10]}, finalized up to #{settled}; {report}"
-        )
+    on_top = [f"{h[:10]} on top of {a[:10]}" for h, a in reissues if a is not None]
+    assert_reissues_allowed(
+        classified,
+        f"{offender.name} was slashed again ({', '.join(on_top)}), "
+        f"finalized up to #{settled}; {report}",
+    )
 
 
 def _reissues(

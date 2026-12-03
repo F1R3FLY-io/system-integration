@@ -10,6 +10,7 @@ sys.path.insert(0, str(REPO_ROOT / "integration-tests"))
 
 from test.infra.slashing import (  # noqa: E402
     MergeRejection,
+    assert_reissues_allowed,
     classify_reissues,
     epoch_boundaries,
     merge_rejections,
@@ -97,6 +98,7 @@ A = "aa" * 32
 B = "bb" * 32
 C = "cc" * 32
 D = "dd" * 32
+E = "ee" * 32
 
 
 def test_merge_rejections_are_read_from_the_log():
@@ -165,7 +167,18 @@ def test_a_rejection_by_the_merge_of_the_blocks_parents_is_after_a_merge_rejecti
 
 def test_a_merge_of_other_parents_does_not_explain_a_reissue():
     result = classify_reissues([(A, None), (B, A)], {B: [C, D]}, [_rejection(A, [C, A])])
-    assert result.duplicates == [B[:10]]
+    assert result.unknown == [B[:10]]
+    assert result.duplicates == []
+
+
+def test_an_earlier_rejection_and_another_parent_set_is_unknown_not_a_duplicate():
+    result = classify_reissues(
+        [(A, None), (B, A)],
+        {B: [C, D, E]},
+        [_rejection(A, [A, C]), _rejection(C, [D, E])],
+    )
+    assert result.unknown == [B[:10]]
+    assert result.duplicates == []
 
 
 def test_a_block_with_one_parent_stays_unknown():
@@ -178,3 +191,53 @@ def test_the_summary_names_each_class():
     assert "1 rejected by a merge" in summary
     assert "0 after a merge rejection" in summary
     assert "1 unknown" in summary
+
+
+FIRST_SLASH = "c646304aa2c819d7" + "0" * 48
+REISSUE = "40f379314efee522" + "0" * 48
+REISSUE_PARENTS = [
+    "a6d1e9936fda2c08" + "0" * 48,
+    "02cdaa85a8d70db9" + "0" * 48,
+    "f30f144c40809011" + "0" * 48,
+]
+RUN_47031955058_LOG = [
+    "DagMerger rejected 2 slashes (parents [22ad721211de4cb1, c646304aa2c819d7, "
+    "fbe54e5d7038a939], base 22ad721211de4cb1): c646304aa2c819d7, fbe54e5d7038a939",
+    "DagMerger rejected 1 slashes (parents [a6d1e9936fda2c08, 02cdaa85a8d70db9, "
+    "f30f144c40809011], base a6d1e9936fda2c08): c646304aa2c819d7",
+    "DagMerger rejected 1 slashes (parents [0df7274358daa5da, 40d5bd7689724c88, "
+    "40f379314efee522], base 0df7274358daa5da): 40f379314efee522",
+]
+
+
+def _run_47031955058(parents=REISSUE_PARENTS, log=RUN_47031955058_LOG):
+    return classify_reissues(
+        [(FIRST_SLASH, None), (REISSUE, FIRST_SLASH)],
+        {REISSUE: parents},
+        merge_rejections(log),
+    )
+
+
+def test_a_reissue_after_a_merge_rejection_passes():
+    classified = _run_47031955058()
+    assert classified.after_rejection == [REISSUE[:10]]
+    assert_reissues_allowed(classified, "validator1")
+
+
+def test_a_reissue_after_the_slash_took_effect_fails():
+    classified = _run_47031955058(log=[])
+    assert classified.duplicates == [REISSUE[:10]]
+    with pytest.raises(AssertionError, match="after the slash took effect.*40f379314e"):
+        assert_reissues_allowed(classified, "validator1")
+
+
+def test_a_reissue_that_the_log_cannot_explain_fails():
+    other_parents = REISSUE_PARENTS[:2] + ["0df7274358daa5da" + "0" * 48]
+    classified = _run_47031955058(parents=other_parents)
+    assert classified.unknown == [REISSUE[:10]]
+    with pytest.raises(AssertionError, match="no logged merge rejection.*40f379314e"):
+        assert_reissues_allowed(classified, "validator1")
+
+
+def test_slashes_without_a_slashing_ancestor_pass():
+    assert_reissues_allowed(classify_reissues([(FIRST_SLASH, None)], {}, []), "validator1")

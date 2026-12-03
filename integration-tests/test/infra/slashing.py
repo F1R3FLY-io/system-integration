@@ -121,6 +121,20 @@ class Reissues:
         )
 
 
+def assert_reissues_allowed(classified: Reissues, context: str) -> None:
+    """Fail unless each slash on a slashing ancestor came after a merge
+    rejection. The specification permits that reissue: the merge that gave
+    the block its pre-state rejected the ancestor's slash, so the offender
+    kept its bond there. A reissue after the slash took effect, or one that
+    the log cannot explain, fails."""
+    problems = []
+    if classified.duplicates:
+        problems.append(f"slashed again after the slash took effect in {classified.duplicates}")
+    if classified.unknown:
+        problems.append(f"slashed again with no logged merge rejection in {classified.unknown}")
+    assert not problems, f"{context}: {'; '.join(problems)}"
+
+
 def classify_reissues(
     slashing: Sequence[Tuple[str, Optional[str]]],
     parents: Mapping[str, Sequence[str]],
@@ -134,15 +148,15 @@ def classify_reissues(
 
     - After a merge rejection: the merge of the block's parents rejected the
       ancestor's slash. The node logs this only with the parents of the merge.
-    - After the slash took effect: no merge rejected the ancestor's slash, or
-      the block has more than one parent and the merge of its parents did
-      not reject it. The pre-state had the slash, so the proposer slashed
-      again.
+    - After the slash took effect: no merge rejected the ancestor's slash.
+      The pre-state had the slash, so the proposer slashed again.
     - Unknown: a merge rejected the ancestor's slash, and the log does not
-      show that this block's pre-state lacked it.
+      show whether this block's pre-state had it. A merge of other parents
+      logs nothing when a parent's own pre-state already lacked the slash,
+      so a missing line for the block's parent set does not show that the
+      slash took effect.
     """
     rejected = {prefix[:16] for r in rejections for prefix in r.carriers}
-    with_parents = any(r.parents is not None for r in rejections)
     after_rejection, duplicates, unknown = [], [], []
     for block_hash, ancestor in slashing:
         if ancestor is None:
@@ -154,8 +168,6 @@ def classify_reissues(
         own = frozenset(p[:16] for p in parents.get(block_hash, ()))
         if any(r.parents == own and ancestor[:16] in r.carriers for r in rejections):
             after_rejection.append(label)
-        elif with_parents and len(own) > 1:
-            duplicates.append(label)
         else:
             unknown.append(label)
     return Reissues(
