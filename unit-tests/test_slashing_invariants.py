@@ -16,6 +16,8 @@ from test.infra.slashing import (  # noqa: E402
     merge_rejections,
     moved_once,
     pre_state_stake,
+    record_pre_state_stakes,
+    rejected_slashes,
     zero_stake_members,
 )
 
@@ -144,51 +146,51 @@ def _rejection(carrier, parents=None):
 
 
 def test_slashes_without_a_slashing_ancestor_are_not_reissues():
-    result = classify_reissues([(A, None), (B, None)], {}, [])
+    result = classify_reissues([(A, ()), (B, ())], {}, [])
     assert (result.total, result.on_ancestor, result.rejected) == (2, 0, [])
 
 
 def test_a_slash_on_an_ancestor_that_no_merge_rejected_is_a_duplicate():
-    result = classify_reissues([(A, None), (B, A)], {B: [A]}, [_rejection(C)])
-    assert result.duplicates == [B[:10]]
+    result = classify_reissues([(A, ()), (B, (A,))], {B: [A]}, [_rejection(C)])
+    assert result.no_rejection_logged == [B[:10]]
     assert result.on_ancestor == 1
 
 
 def test_without_parents_in_the_log_a_rejected_ancestor_is_unknown():
-    result = classify_reissues([(A, None), (B, A)], {B: [A, C]}, [_rejection(A)])
+    result = classify_reissues([(A, ()), (B, (A,))], {B: [A, C]}, [_rejection(A)])
     assert result.rejected == [A[:10]]
     assert result.unknown == [B[:10]]
 
 
 def test_a_rejection_by_the_merge_of_the_blocks_parents_is_after_a_merge_rejection():
-    result = classify_reissues([(A, None), (B, A)], {B: [D, C]}, [_rejection(A, [C, D])])
+    result = classify_reissues([(A, ()), (B, (A,))], {B: [D, C]}, [_rejection(A, [C, D])])
     assert result.after_rejection == [B[:10]]
     assert result.on_ancestor == 1
 
 
 def test_a_merge_of_other_parents_does_not_explain_a_reissue():
-    result = classify_reissues([(A, None), (B, A)], {B: [C, D]}, [_rejection(A, [C, A])])
+    result = classify_reissues([(A, ()), (B, (A,))], {B: [C, D]}, [_rejection(A, [C, A])])
     assert result.unknown == [B[:10]]
-    assert result.duplicates == []
+    assert result.no_rejection_logged == []
 
 
 def test_an_earlier_rejection_and_another_parent_set_is_unknown_not_a_duplicate():
     result = classify_reissues(
-        [(A, None), (B, A)],
+        [(A, ()), (B, (A,))],
         {B: [C, D, E]},
         [_rejection(A, [A, C]), _rejection(C, [D, E])],
     )
     assert result.unknown == [B[:10]]
-    assert result.duplicates == []
+    assert result.no_rejection_logged == []
 
 
 def test_a_block_with_one_parent_stays_unknown():
-    result = classify_reissues([(A, None), (B, A)], {B: [C]}, [_rejection(A, [C, D])])
+    result = classify_reissues([(A, ()), (B, (A,))], {B: [C]}, [_rejection(A, [C, D])])
     assert result.unknown == [B[:10]]
 
 
 def test_the_summary_names_each_class():
-    summary = classify_reissues([(A, None), (B, A)], {B: [A]}, [_rejection(A)]).summary()
+    summary = classify_reissues([(A, ()), (B, (A,))], {B: [A]}, [_rejection(A)]).summary()
     assert "1 rejected by a merge" in summary
     assert "0 after a merge rejection" in summary
     assert "1 unknown" in summary
@@ -213,7 +215,7 @@ RUN_47031955058_LOG = [
 
 def _run_47031955058(parents=REISSUE_PARENTS, log=RUN_47031955058_LOG):
     return classify_reissues(
-        [(FIRST_SLASH, None), (REISSUE, FIRST_SLASH)],
+        [(FIRST_SLASH, ()), (REISSUE, (FIRST_SLASH,))],
         {REISSUE: parents},
         merge_rejections(log),
     )
@@ -223,50 +225,151 @@ def test_the_run_47031955058_reissue_is_after_a_merge_rejection_in_the_report():
     assert _run_47031955058().after_rejection == [REISSUE[:10]]
 
 
-def test_a_reissue_with_stake_in_its_pre_state_passes():
-    assert_reissues_allowed({REISSUE: BOND}, "validator1")
+ON_FIRST_SLASH = {REISSUE: (FIRST_SLASH,)}
+RUN_REJECTED = rejected_slashes(merge_rejections(RUN_47031955058_LOG))
+
+
+def test_the_run_47031955058_reissue_passes():
+    assert_reissues_allowed({REISSUE: BOND}, ON_FIRST_SLASH, RUN_REJECTED, [], "validator1")
 
 
 def test_a_reissue_without_stake_in_its_pre_state_fails():
     with pytest.raises(AssertionError, match="no stake in the pre-state of.*40f379314e"):
-        assert_reissues_allowed({REISSUE: 0}, "validator1")
+        assert_reissues_allowed({REISSUE: 0}, ON_FIRST_SLASH, RUN_REJECTED, [], "validator1")
 
 
 def test_a_reissue_whose_pre_state_could_not_be_read_fails():
     with pytest.raises(AssertionError, match="could not be read.*40f379314e: block not found"):
-        assert_reissues_allowed({REISSUE: "block not found"}, "validator1")
+        assert_reissues_allowed(
+            {REISSUE: "block not found"}, ON_FIRST_SLASH, RUN_REJECTED, [], "validator1"
+        )
 
 
-def test_slashes_without_a_reissue_pass():
-    assert_reissues_allowed({}, "validator1")
+def test_a_reissue_whose_pre_state_was_not_read_fails():
+    with pytest.raises(AssertionError, match="was not read for.*40f379314e"):
+        assert_reissues_allowed({}, ON_FIRST_SLASH, RUN_REJECTED, [], "validator1")
+
+
+def test_a_reissue_with_stake_and_no_merge_rejection_fails():
+    with pytest.raises(
+        AssertionError, match="reissue without a merge rejection.*40f379314e on c646304aa2"
+    ):
+        assert_reissues_allowed({REISSUE: BOND}, ON_FIRST_SLASH, frozenset(), [], "validator1")
+
+
+def test_a_rejection_of_only_one_of_two_ancestors_fails():
+    with pytest.raises(AssertionError, match="without a merge rejection.*40f379314e on bbbbbbbbbb"):
+        assert_reissues_allowed(
+            {REISSUE: BOND}, {REISSUE: (FIRST_SLASH, B)}, RUN_REJECTED, [], "validator1"
+        )
+
+
+def test_a_rejection_on_any_node_with_any_parents_is_sufficient():
+    rejected = rejected_slashes(merge_rejections(RUN_47031955058_LOG[:1]))
+    assert_reissues_allowed({REISSUE: BOND}, ON_FIRST_SLASH, rejected, [], "validator1")
+
+
+def test_an_unread_log_and_no_rejection_fails_with_the_log_error():
+    with pytest.raises(AssertionError, match="logs of .*validator2: OSError.* could not be read"):
+        assert_reissues_allowed(
+            {REISSUE: BOND}, ON_FIRST_SLASH, frozenset(), ["validator2: OSError: gone"], "v1"
+        )
+
+
+def test_an_unread_log_does_not_fail_when_another_log_has_the_rejection():
+    assert_reissues_allowed(
+        {REISSUE: BOND}, ON_FIRST_SLASH, RUN_REJECTED, ["validator2: OSError: gone"], "v1"
+    )
+
+
+def test_slashes_without_a_reissue_pass_even_with_unread_logs():
+    assert_reissues_allowed({}, {}, frozenset(), ["validator2: OSError: gone"], "validator1")
 
 
 class _Client:
-    def __init__(self, answer):
-        self.answer = answer
+    def __init__(self, bonds, withdrawers=None):
+        self.answers = {"getBonds": bonds, "getWithdrawers": withdrawers or {}}
         self.calls = []
 
     def exploratory_deploy(self, term, block_hash, **options):
-        self.calls.append((term, block_hash, options.get("usePreStateHash", False)))
-        if isinstance(self.answer, Exception):
-            raise self.answer
-        return [self.answer]
+        method = "getWithdrawers" if "getWithdrawers" in term else "getBonds"
+        self.calls.append((method, block_hash, options.get("usePreStateHash", False)))
+        answer = self.answers[method]
+        if isinstance(answer, Exception):
+            raise answer
+        return [answer]
 
 
-def test_the_pre_state_stake_is_read_on_the_blocks_pre_state(monkeypatch):
+@pytest.fixture
+def _plain_maps(monkeypatch):
     monkeypatch.setattr("f1r3fly.par.par_as_map", lambda par: par)
+
+
+def test_the_pre_state_stake_is_read_on_the_blocks_pre_state(_plain_maps):
     client = _Client({"aa11": "100", "bb22": "0"})
     assert pre_state_stake(client, "aa11", REISSUE) == 100
-    ((term, block_hash, use_pre_state),) = client.calls
-    assert "getBonds" in term
-    assert (block_hash, use_pre_state) == (REISSUE, True)
+    assert client.calls == [("getBonds", REISSUE, True), ("getWithdrawers", REISSUE, True)]
 
 
-def test_an_offender_missing_from_the_pre_state_bonds_has_no_stake(monkeypatch):
-    monkeypatch.setattr("f1r3fly.par.par_as_map", lambda par: par)
-    assert pre_state_stake(_Client({"bb22": "100"}), "aa11", REISSUE) == 0
+def test_the_pre_state_stake_adds_the_stake_in_quarantine(_plain_maps):
+    client = _Client({"aa11": "0"}, {"aa11": [70, 1234], "bb22": [5, 99]})
+    assert pre_state_stake(client, "aa11", REISSUE) == 70
+    assert pre_state_stake(_Client({"aa11": "30"}, {"aa11": [70, 1234]}), "aa11", REISSUE) == 100
+
+
+def test_an_offender_missing_from_the_pre_state_has_no_stake(_plain_maps):
+    assert pre_state_stake(_Client({"bb22": "100"}, {"bb22": [5, 99]}), "aa11", REISSUE) == 0
 
 
 def test_a_failed_pre_state_read_gives_its_error():
     stake = pre_state_stake(_Client(RuntimeError("block not found")), "aa11", REISSUE)
     assert stake == "RuntimeError: block not found"
+
+
+def test_a_failed_withdrawers_read_gives_its_error(_plain_maps):
+    stake = pre_state_stake(_Client({"aa11": "100"}, RuntimeError("busy")), "aa11", REISSUE)
+    assert stake == "RuntimeError: busy"
+
+
+class _Flaky:
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.read = []
+
+    def exploratory_deploy(self, term, block_hash, **options):
+        self.read.append(block_hash)
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return [answer]
+
+
+def test_a_failed_pre_state_read_is_read_again(monkeypatch):
+    monkeypatch.setattr("f1r3fly.par.par_as_map", lambda par: par)
+    client = _Flaky([RuntimeError("deadline exceeded"), {"aa11": "100"}, {}])
+    stakes = {}
+    record_pre_state_stakes(client, "aa11", [(REISSUE, (FIRST_SLASH,))], stakes)
+    assert stakes == {REISSUE: "RuntimeError: deadline exceeded"}
+    record_pre_state_stakes(client, "aa11", [(REISSUE, (FIRST_SLASH,))], stakes)
+    assert stakes == {REISSUE: 100}
+
+
+def test_a_pre_state_stake_that_was_read_is_kept(monkeypatch):
+    monkeypatch.setattr("f1r3fly.par.par_as_map", lambda par: par)
+    client = _Flaky([])
+    stakes = {REISSUE: 100}
+    record_pre_state_stakes(client, "aa11", [(REISSUE, (FIRST_SLASH,))], stakes)
+    assert stakes == {REISSUE: 100} and client.read == []
+
+
+def test_a_block_without_a_slashing_ancestor_gets_no_pre_state_read():
+    client = _Flaky([])
+    stakes = {}
+    record_pre_state_stakes(client, "aa11", [(FIRST_SLASH, ())], stakes)
+    assert stakes == {} and client.read == []
+
+
+def test_the_summary_does_not_say_that_an_unlogged_slash_took_effect():
+    summary = classify_reissues([(FIRST_SLASH, ()), (REISSUE, (FIRST_SLASH,))], {}, []).summary()
+    assert "with no rejection logged ['40f379314e']" in summary
+    assert "took effect" not in summary
