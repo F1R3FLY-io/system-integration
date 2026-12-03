@@ -10,10 +10,12 @@ sys.path.insert(0, str(REPO_ROOT / "integration-tests"))
 
 from test.infra.slashing import (  # noqa: E402
     MergeRejection,
+    assert_reissues_allowed,
     classify_reissues,
     epoch_boundaries,
     merge_rejections,
     moved_once,
+    pre_state_stake,
     zero_stake_members,
 )
 
@@ -97,6 +99,7 @@ A = "aa" * 32
 B = "bb" * 32
 C = "cc" * 32
 D = "dd" * 32
+E = "ee" * 32
 
 
 def test_merge_rejections_are_read_from_the_log():
@@ -165,7 +168,18 @@ def test_a_rejection_by_the_merge_of_the_blocks_parents_is_after_a_merge_rejecti
 
 def test_a_merge_of_other_parents_does_not_explain_a_reissue():
     result = classify_reissues([(A, None), (B, A)], {B: [C, D]}, [_rejection(A, [C, A])])
-    assert result.duplicates == [B[:10]]
+    assert result.unknown == [B[:10]]
+    assert result.duplicates == []
+
+
+def test_an_earlier_rejection_and_another_parent_set_is_unknown_not_a_duplicate():
+    result = classify_reissues(
+        [(A, None), (B, A)],
+        {B: [C, D, E]},
+        [_rejection(A, [A, C]), _rejection(C, [D, E])],
+    )
+    assert result.unknown == [B[:10]]
+    assert result.duplicates == []
 
 
 def test_a_block_with_one_parent_stays_unknown():
@@ -178,3 +192,81 @@ def test_the_summary_names_each_class():
     assert "1 rejected by a merge" in summary
     assert "0 after a merge rejection" in summary
     assert "1 unknown" in summary
+
+
+FIRST_SLASH = "c646304aa2c819d7" + "0" * 48
+REISSUE = "40f379314efee522" + "0" * 48
+REISSUE_PARENTS = [
+    "a6d1e9936fda2c08" + "0" * 48,
+    "02cdaa85a8d70db9" + "0" * 48,
+    "f30f144c40809011" + "0" * 48,
+]
+RUN_47031955058_LOG = [
+    "DagMerger rejected 2 slashes (parents [22ad721211de4cb1, c646304aa2c819d7, "
+    "fbe54e5d7038a939], base 22ad721211de4cb1): c646304aa2c819d7, fbe54e5d7038a939",
+    "DagMerger rejected 1 slashes (parents [a6d1e9936fda2c08, 02cdaa85a8d70db9, "
+    "f30f144c40809011], base a6d1e9936fda2c08): c646304aa2c819d7",
+    "DagMerger rejected 1 slashes (parents [0df7274358daa5da, 40d5bd7689724c88, "
+    "40f379314efee522], base 0df7274358daa5da): 40f379314efee522",
+]
+
+
+def _run_47031955058(parents=REISSUE_PARENTS, log=RUN_47031955058_LOG):
+    return classify_reissues(
+        [(FIRST_SLASH, None), (REISSUE, FIRST_SLASH)],
+        {REISSUE: parents},
+        merge_rejections(log),
+    )
+
+
+def test_the_run_47031955058_reissue_is_after_a_merge_rejection_in_the_report():
+    assert _run_47031955058().after_rejection == [REISSUE[:10]]
+
+
+def test_a_reissue_with_stake_in_its_pre_state_passes():
+    assert_reissues_allowed({REISSUE: BOND}, "validator1")
+
+
+def test_a_reissue_without_stake_in_its_pre_state_fails():
+    with pytest.raises(AssertionError, match="no stake in the pre-state of.*40f379314e"):
+        assert_reissues_allowed({REISSUE: 0}, "validator1")
+
+
+def test_a_reissue_whose_pre_state_could_not_be_read_fails():
+    with pytest.raises(AssertionError, match="could not be read.*40f379314e: block not found"):
+        assert_reissues_allowed({REISSUE: "block not found"}, "validator1")
+
+
+def test_slashes_without_a_reissue_pass():
+    assert_reissues_allowed({}, "validator1")
+
+
+class _Client:
+    def __init__(self, answer):
+        self.answer = answer
+        self.calls = []
+
+    def exploratory_deploy(self, term, block_hash, **options):
+        self.calls.append((term, block_hash, options.get("usePreStateHash", False)))
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return [self.answer]
+
+
+def test_the_pre_state_stake_is_read_on_the_blocks_pre_state(monkeypatch):
+    monkeypatch.setattr("f1r3fly.par.par_as_map", lambda par: par)
+    client = _Client({"aa11": "100", "bb22": "0"})
+    assert pre_state_stake(client, "aa11", REISSUE) == 100
+    ((term, block_hash, use_pre_state),) = client.calls
+    assert "getBonds" in term
+    assert (block_hash, use_pre_state) == (REISSUE, True)
+
+
+def test_an_offender_missing_from_the_pre_state_bonds_has_no_stake(monkeypatch):
+    monkeypatch.setattr("f1r3fly.par.par_as_map", lambda par: par)
+    assert pre_state_stake(_Client({"bb22": "100"}), "aa11", REISSUE) == 0
+
+
+def test_a_failed_pre_state_read_gives_its_error():
+    stake = pre_state_stake(_Client(RuntimeError("block not found")), "aa11", REISSUE)
+    assert stake == "RuntimeError: block not found"
