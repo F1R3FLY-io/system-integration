@@ -404,3 +404,40 @@ def test_session_cleanup_does_not_check_the_protocol_settings(monkeypatch, tmp_p
     )
     subprocess_provider.SubprocessProvider.cleanup_session("cafe0001")
     assert not session_dir.exists()
+
+
+def test_a_relative_include_is_read_from_the_config_directory(tmp_path, monkeypatch):
+    conf_dir = tmp_path / "conf"
+    conf_dir.mkdir()
+    (conf_dir / "shared.conf").write_text("protocol-client { network-id = testnet }\n")
+    rust = conf_dir / "rust.conf"
+    rust.write_text('include "shared.conf"\n' + _CONF)
+    elsewhere = tmp_path / "cwd"
+    elsewhere.mkdir()
+    (elsewhere / "shared.conf").write_text("this is { not valid HOCON\n")
+    monkeypatch.chdir(elsewhere)
+    text = protocol.session_conf_text(rust.read_text(), 1, str(rust))
+    assert protocol.configured_protocol_version(text, "copy") == 1
+
+
+@pytest.mark.parametrize(
+    "include",
+    ['include "shared.conf"', 'include file("shared.conf")', 'include required("shared.conf")'],
+)
+def test_a_session_copy_refuses_a_relative_include(tmp_path, include):
+    rust = tmp_path / "rust.conf"
+    rust.write_text(include + "\n" + _CONF)
+    (tmp_path / "shared.conf").write_text("a = 1\n")
+    with pytest.raises(ValueError, match="absolute include path"):
+        protocol.protocol_conf_copies([str(rust)], 7, directory=str(tmp_path / "copies"))
+
+
+def test_a_session_copy_keeps_an_absolute_include(tmp_path):
+    shared = tmp_path / "shared.conf"
+    shared.write_text("a = 1\n")
+    rust = tmp_path / "rust.conf"
+    rust.write_text(f'include "{shared}"\n' + _CONF)
+    copies_dir = tmp_path / "copies"
+    copies_dir.mkdir()
+    (copy,) = protocol.protocol_conf_copies([str(rust)], 7, directory=str(copies_dir))
+    assert Path(copy).read_text().startswith(f'include "{shared}"')

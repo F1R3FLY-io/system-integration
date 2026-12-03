@@ -120,17 +120,25 @@ def receipt_cost(
         time.sleep(interval)
 
 
-def receipt_outcome(node, deploy_id: str) -> str:
+RECEIPT_OF_A_LATER_COPY = "unavailable: receipt is for a later copy (NotRun)"
+
+
+def receipt_outcome(node, deploy_id: str, timeout: float = 30) -> str:
     """Why a deploy ended as it did, from ``node``'s receipt for it: the
     receipt's outcome when the deploy executed (``Conflicted``,
     ``UserFailure`` and so on), else the receipt status (``notRetained``,
-    for one). For a report only: a read that fails gives its error."""
+    for one). For a report only: a read that fails gives its error.
+
+    The receipt describes the deploy's latest copy. A ``NotRun`` receipt is
+    a later copy that was skipped, so it does not give the cause of an
+    earlier copy's outcome: ``RECEIPT_OF_A_LATER_COPY`` is returned."""
     try:
-        answer = node.api_get(f"/deploy/offered/{deploy_id}/receipt", timeout=30)
+        answer = node.api_get(f"/deploy/offered/{deploy_id}/receipt", timeout=timeout)
     except Exception as exc:
         return f"unreadable: {exc}"
     if answer.get("status") == "executed":
-        return str((answer.get("receipt") or {}).get("outcome", "executed"))
+        outcome = str((answer.get("receipt") or {}).get("outcome", "executed"))
+        return RECEIPT_OF_A_LATER_COPY if outcome.startswith("NotRun") else outcome
     return str(answer.get("status"))
 
 

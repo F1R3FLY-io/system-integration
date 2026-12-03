@@ -479,18 +479,38 @@ def _read_outcome(node, workload: Workload, record, block_hash: str, protocol_ve
     return (None if problem is None else f"{record.kind} {record.deploy_id[:16]}: {problem}"), cost
 
 
-def with_failed_receipts(deploy_rows: List[dict], node, protocol_version: int) -> List[dict]:
+RECEIPT_READS_SECONDS = 60.0
+
+RECEIPT_NOT_READ = "not read: deadline passed"
+
+
+def with_failed_receipts(
+    deploy_rows: List[dict],
+    node,
+    protocol_version: int,
+    deadline_seconds: float = RECEIPT_READS_SECONDS,
+) -> List[dict]:
     """``deploy_rows`` with ``receipt_outcome`` added to each Failed deploy:
     why it failed, from ``node``'s receipt. Only at a protocol whose blocks
-    execute their deploys later; before that, the deploy's block shows it."""
+    execute their deploys later; before that, the deploy's block shows it.
+    All the reads share ``deadline_seconds``, so a node that stalls cannot
+    hold back the report: a deploy not read by then gets
+    ``RECEIPT_NOT_READ``."""
     if not executes_later(protocol_version):
         return deploy_rows
-    return [
-        {**row, "receipt_outcome": receipt_outcome(node, row["deploy_id"])}
-        if row.get("terminal") == "FAILED"
-        else row
-        for row in deploy_rows
-    ]
+    deadline = time.monotonic() + deadline_seconds
+    rows = []
+    for row in deploy_rows:
+        if row.get("terminal") == "FAILED":
+            left = deadline - time.monotonic()
+            outcome = (
+                receipt_outcome(node, row["deploy_id"], timeout=min(30.0, left))
+                if left > 0
+                else RECEIPT_NOT_READ
+            )
+            row = {**row, "receipt_outcome": outcome}
+        rows.append(row)
+    return rows
 
 
 def _converge(nodes: Sequence, timeout: float) -> Tuple[Optional[dict], Optional[str]]:

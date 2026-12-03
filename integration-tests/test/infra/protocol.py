@@ -80,6 +80,9 @@ def with_protocol_version(conf_text: str, version: int, source: str) -> str:
 def _resolved(conf_text: str, path: str, source: str):
     """The value HOCON gives ``path`` in ``conf_text``, or ``_MISSING``.
 
+    A relative ``include`` is read from the directory of ``source``, as the
+    node reads it from the directory of the config file.
+
     The node merges its built-in defaults before it resolves substitutions,
     so a substitution elsewhere in the file can refer to a default that this
     file does not have. The file is therefore read without resolving them.
@@ -88,8 +91,11 @@ def _resolved(conf_text: str, path: str, source: str):
     from pyhocon import ConfigFactory
     from pyhocon.config_tree import ConfigSubstitution, ConfigValues
 
+    basedir = os.path.dirname(source) or None
     try:
-        value = ConfigFactory.parse_string(conf_text, resolve=False).get(path, _MISSING)
+        value = ConfigFactory.parse_string(conf_text, basedir=basedir, resolve=False).get(
+            path, _MISSING
+        )
     except Exception as error:
         raise ValueError(f"{source} is not valid HOCON: {error}") from None
     if isinstance(value, (ConfigValues, ConfigSubstitution)):
@@ -140,6 +146,18 @@ def session_conf_text(conf_text: str, version: int, source: str) -> str:
     return text
 
 
+_INCLUDE = re.compile(r'^\s*include\s+(?:required\(\s*)?(?:file\(\s*)?"([^"]+)"', re.MULTILINE)
+
+
+def _relative_includes(conf_text: str) -> list:
+    """The file includes in ``conf_text`` that use a relative path."""
+    return [
+        target
+        for target in _INCLUDE.findall(conf_text)
+        if not os.path.isabs(target) and "://" not in target
+    ]
+
+
 def protocol_conf_copies(paths: Sequence[str], version: int, directory: Optional[str] = None):
     """Copies of the config files at ``paths`` for protocol ``version`` (see
     ``session_conf_text``), written to ``directory`` (a new temporary directory by
@@ -151,6 +169,12 @@ def protocol_conf_copies(paths: Sequence[str], version: int, directory: Optional
     for path in paths:
         with open(path, encoding="utf-8") as source:
             text = source.read()
+        relative = _relative_includes(text)
+        if relative:
+            raise ValueError(
+                f"{path} includes {relative} by a relative path; the protocol {version} "
+                f"copy is written to another directory, so use an absolute include path"
+            )
         copy = os.path.join(directory, os.path.basename(path))
         with open(copy, "w", encoding="utf-8") as target:
             target.write(session_conf_text(text, version, path))

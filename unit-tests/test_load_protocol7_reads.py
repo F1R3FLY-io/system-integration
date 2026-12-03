@@ -251,3 +251,32 @@ def test_no_receipt_is_read_at_protocol_1():
     rows = [{"deploy_id": "a", "terminal": "FAILED"}]
     assert load_run.with_failed_receipts(rows, node, 1) == rows
     assert node.read == []
+
+
+@pytest.mark.parametrize("outcome", ["NotRun", "NotRun(AlreadyIncluded)"])
+def test_a_not_run_receipt_does_not_give_a_cause(outcome):
+    node = _ReceiptNode({"a": _executed(outcome)})
+    assert workloads.receipt_outcome(node, "a") == workloads.RECEIPT_OF_A_LATER_COPY
+
+
+def test_receipt_reads_stop_at_the_shared_deadline(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(load_run.time, "monotonic", lambda: now[0])
+
+    class _SlowNode(_ReceiptNode):
+        def api_get(self, path, timeout=60):
+            self.timeouts.append(timeout)
+            now[0] += 25.0
+            return super().api_get(path, timeout)
+
+    node = _SlowNode({d: _executed("Conflicted") for d in "abcd"})
+    node.timeouts = []
+    rows = [{"deploy_id": d, "terminal": "FAILED"} for d in "abcd"]
+    out = load_run.with_failed_receipts(rows, node, 7, deadline_seconds=60)
+    assert [r["receipt_outcome"] for r in out] == [
+        "Conflicted",
+        "Conflicted",
+        "Conflicted",
+        load_run.RECEIPT_NOT_READ,
+    ]
+    assert node.timeouts == [30.0, 30.0, 10.0]
