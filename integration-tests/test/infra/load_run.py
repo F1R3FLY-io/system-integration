@@ -15,6 +15,7 @@ spread, tip-minus-LFB, block-ingest backlog) are reported as pressure.
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import json
 import logging
@@ -40,7 +41,14 @@ from .metrics import (
     scrape_gauges,
 )
 from .polling import wait_for_lfb_converged
-from .workloads import SetupContext, Workload, executed_cost
+from .workloads import (
+    SetupContext,
+    Workload,
+    deploy_cost,
+    executes_later,
+    observe_executed,
+    receipt_outcome,
+)
 
 # Rise per minute, from a step's first half to its second, beyond which a depth
 # is still growing.
@@ -456,15 +464,53 @@ def _final_latencies(tracker: LifecycleTracker, phase: str) -> dict:
     }
 
 
-def _read_outcome(node, workload: Workload, record, block_hash: str):
-    """A finalized deploy read on ``node`` at its block: (what is wrong with
-    it, or None; its cost, or None when it could not be read)."""
+def _read_outcome(node, workload: Workload, record, block_hash: str, protocol_version: int = 1):
+    """A finalized deploy read on ``node``: (what is wrong with it, or None;
+    its cost, or None when it could not be read). It reads at the deploy's
+    block, or after the deploy executed at a protocol whose blocks execute
+    their deploys later (``workloads.executes_later``)."""
     try:
-        cost = executed_cost(node, record.deploy_id, block_hash)
-        problem = workload.observe(node, record.deploy_id, record.index, block_hash)
+        cost = deploy_cost(node, record.deploy_id, block_hash, protocol_version)
+        problem = observe_executed(
+            workload, node, record.deploy_id, record.index, block_hash, protocol_version
+        )
     except Exception as exc:
         return f"{record.kind} {record.deploy_id[:16]}: {exc}", None
     return (None if problem is None else f"{record.kind} {record.deploy_id[:16]}: {problem}"), cost
+
+
+RECEIPT_READS_SECONDS = 60.0
+
+RECEIPT_NOT_READ = "not read: deadline passed"
+
+
+def with_failed_receipts(
+    deploy_rows: List[dict],
+    node,
+    protocol_version: int,
+    deadline_seconds: float = RECEIPT_READS_SECONDS,
+) -> List[dict]:
+    """``deploy_rows`` with ``receipt_outcome`` added to each Failed deploy:
+    why it failed, from ``node``'s receipt. Only at a protocol whose blocks
+    execute their deploys later; before that, the deploy's block shows it.
+    All the reads share ``deadline_seconds``, so a node that stalls cannot
+    hold back the report: a deploy not read by then gets
+    ``RECEIPT_NOT_READ``."""
+    if not executes_later(protocol_version):
+        return deploy_rows
+    deadline = time.monotonic() + deadline_seconds
+    rows = []
+    for row in deploy_rows:
+        if row.get("terminal") == "FAILED":
+            left = deadline - time.monotonic()
+            outcome = (
+                receipt_outcome(node, row["deploy_id"], timeout=min(30.0, left))
+                if left > 0
+                else RECEIPT_NOT_READ
+            )
+            row = {**row, "receipt_outcome": outcome}
+        rows.append(row)
+    return rows
 
 
 def _converge(nodes: Sequence, timeout: float) -> Tuple[Optional[dict], Optional[str]]:
@@ -501,6 +547,7 @@ def run_load(
     spread: bool = False,
     out: Optional[str] = None,
     wait_for_baseline: bool = True,
+    protocol_version: int = 1,
 ) -> LoadRun:
     """Run ``steps`` of ``workload`` against ``shard``, signed by ``senders``.
 
@@ -512,6 +559,8 @@ def run_load(
     lines, deploys beside it as ``<out>-deploys.jsonl``) when given. Unless
     ``wait_for_baseline`` is off, the run starts once every node has
     finalized a block and all are within 5 heights of each other.
+    ``protocol_version`` is the shard's Casper protocol, which decides where
+    each deploy's result and cost are read.
     """
     named_validators = shard.named_validators
     validators = list(named_validators.values())
@@ -532,7 +581,12 @@ def run_load(
     vabn = VabnSource(validators)
     workload.prepare(
         SetupContext(
-            node=node, key=key, all_nodes=shard.all_nodes, timeout=timeouts.finalization, vabn=vabn
+            node=node,
+            key=key,
+            all_nodes=shard.all_nodes,
+            timeout=timeouts.finalization,
+            vabn=vabn,
+            protocol_version=protocol_version,
         )
     )
 
@@ -556,7 +610,7 @@ def run_load(
     tracker.on_finalized(
         readonly.name,
         lambda record, block_hash: outcome_reads.append(
-            readers.submit(_read_outcome, readonly, workload, record, block_hash)
+            readers.submit(_read_outcome, readonly, workload, record, block_hash, protocol_version)
         ),
     )
     tracker.start_lfb_monitor()
@@ -727,10 +781,16 @@ def run_load(
         row["failures"] = row["failures"] + settlement_failures(settled_row)
         row["ok"] = not row["failures"]
         _write(out, {"stage": "final", **row})
+    deploy_rows = with_failed_receipts(tracker.deploy_rows(), readonly, protocol_version)
+    failed_outcomes = dict(
+        collections.Counter(d["receipt_outcome"] for d in deploy_rows if "receipt_outcome" in d)
+    )
+    if failed_outcomes:
+        logging.info("  failed deploys by receipt outcome: %s", failed_outcomes)
     deploys_out = out.removesuffix(".jsonl") + "-deploys.jsonl" if out is not None else None
     if deploys_out is not None:
         with open(deploys_out, "w") as deploys:
-            for deploy in tracker.deploy_rows():
+            for deploy in deploy_rows:
                 deploys.write(json.dumps(deploy) + "\n")
 
     def total(key: str) -> int:
@@ -771,6 +831,7 @@ def run_load(
         "converged_lfbs": converged,
         "convergence_failure": convergence_failure,
         "deploy_cost": cost,
+        "failed_outcomes": failed_outcomes,
         "state_problems": problems,
         "sampler_read_failures": sampler.read_failures,
         "deploys_out": deploys_out,

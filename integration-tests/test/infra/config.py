@@ -10,7 +10,7 @@ import dataclasses
 import os
 from typing import Dict, FrozenSet, List, Optional, Tuple
 
-from .protocol import configured_protocol_version, protocol_conf_copies
+from .protocol import configured_protocol_version, protocol_conf_copies, session_conf_text
 from .types import NodeRole, ValidatorIdentity
 
 _DEFAULT_IMAGE = "f1r3flyindustries/f1r3fly-rust:latest"
@@ -267,12 +267,21 @@ class ResourcePaths:
 
     @classmethod
     def resolve(cls, protocol_version: Optional[int] = None) -> "ResourcePaths":
-        """Build paths relative to the integration-tests directory.
+        """The paths a session's nodes run from (``locate``), with node
+        configs for ``protocol_version``.
 
         ``protocol_version`` selects the Casper protocol the session's nodes
         run. ``None``, or the version the base configs set, uses the base
         configs. Another version uses per-session copies of them with only
         ``protocol-version`` changed (``infra/protocol.py``)."""
+        return cls.locate().with_protocol_version(protocol_version)
+
+    @classmethod
+    def locate(cls) -> "ResourcePaths":
+        """Build paths relative to the integration-tests directory, and check
+        that each one exists. The node configs are not read, so cleanup that
+        needs only the directories does not depend on their protocol
+        settings."""
         # integration-tests/test/infra/config.py → integration-tests/
         integration_tests = os.path.dirname(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -304,19 +313,25 @@ class ResourcePaths:
             elif not os.path.isfile(path):
                 raise FileNotFoundError(f"Test resource file '{field.name}' not found at {path}")
 
-        return paths.with_protocol_version(protocol_version)
+        return paths
 
     def with_protocol_version(self, protocol_version: Optional[int]) -> "ResourcePaths":
         """These paths with node configs for ``protocol_version``."""
+        texts = {}
         base = {}
         for conf in (self.rust_conf, self.standalone_conf):
             with open(conf, encoding="utf-8") as source:
-                base[conf] = configured_protocol_version(source.read(), conf)
+                texts[conf] = source.read()
+            base[conf] = configured_protocol_version(texts[conf], conf)
         if len(set(base.values())) != 1:
             raise ValueError(f"The base node configs set different protocol versions: {base}")
         (base_version,) = set(base.values())
-        if protocol_version is None or protocol_version == base_version:
-            return dataclasses.replace(self, protocol_version=base_version)
+        if protocol_version is None:
+            protocol_version = base_version
+        if all(
+            session_conf_text(text, protocol_version, conf) == text for conf, text in texts.items()
+        ):
+            return dataclasses.replace(self, protocol_version=protocol_version)
         rust_conf, standalone_conf = protocol_conf_copies(
             [self.rust_conf, self.standalone_conf], protocol_version
         )

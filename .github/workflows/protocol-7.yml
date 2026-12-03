@@ -5,13 +5,19 @@ name: Protocol 7 suite
 # (integration-tests/test/protocol-7-suite.txt) with every node at protocol 7.
 # Each node must report protocol 7 when it starts, so an image without
 # protocol 7 support fails rather than passing at protocol 1.
+# The per-session config copies also set
+# casper.genesis-block-data.allow-pending-protocol = true, so the suite runs
+# against a build whose protocol 7 activation is Pending, Testing or
+# Approved. ca-canary builds use Testing. A Pending build refuses a protocol 7
+# genesis without the opt-in. Older builds ignore the key.
 on:
   workflow_dispatch:
     inputs:
       image:
         description: >-
           Node image that supports protocol 7 (built from f1r3node-rust ca-canary
-          after PR #1118).
+          after PR #1118). Its protocol 7 activation can be Pending, Testing or
+          Approved.
         required: true
 
 permissions:
