@@ -1,6 +1,7 @@
 """Unit coverage for the session's Casper protocol version: per-session node
 configs, the startup check and selection by the protocol_version marker."""
 
+import dataclasses
 import importlib
 import sys
 from pathlib import Path
@@ -71,19 +72,66 @@ def test_a_protocol_7_copy_keeps_an_opt_in_the_file_already_sets():
     assert copy == text.replace("protocol-version = 1", "protocol-version = 7")
 
 
-@pytest.mark.parametrize("value", ["false", "yes"])
-def test_a_protocol_7_copy_refuses_another_opt_in_value(value):
-    text = _CONF.replace("  }\n}", f"    allow-pending-protocol = {value}\n  }}\n}}")
-    with pytest.raises(ValueError, match=f"rust.conf sets allow-pending-protocol to {value}"):
+@pytest.mark.parametrize(
+    "line",
+    [
+        "allow-pending-protocol = false",
+        "allow-pending-protocol = false # off",
+        "allow-pending-protocol = yes",
+    ],
+)
+def test_a_protocol_7_copy_refuses_another_opt_in_value(line):
+    text = _CONF.replace("  }\n}", f"    {line}\n  }}\n}}")
+    with pytest.raises(ValueError, match="allow-pending-protocol to .*needs true"):
         protocol.session_conf_text(text, 7, "rust.conf")
 
 
-def test_a_protocol_7_copy_refuses_a_repeated_opt_in():
-    text = _CONF.replace(
-        "  }\n}", "    allow-pending-protocol = true\n    allow-pending-protocol = true\n  }\n}"
+def test_a_protocol_7_copy_refuses_a_later_override_of_the_opt_in():
+    text = (
+        _CONF.replace(
+            "    protocol-version = 1\n",
+            "    protocol-version = 1\n    allow-pending-protocol = true\n",
+        )
+        + "casper.genesis-block-data.allow-pending-protocol = false\n"
     )
-    with pytest.raises(ValueError, match="exactly one allow-pending-protocol = true"):
+    with pytest.raises(ValueError, match="needs true"):
         protocol.session_conf_text(text, 7, "rust.conf")
+
+
+def test_an_opt_in_in_another_block_does_not_count():
+    text = _CONF + "other {\n  allow-pending-protocol = true\n}\n"
+    copy = protocol.session_conf_text(text, 7, "rust.conf")
+    assert "    protocol-version = 7\n    allow-pending-protocol = true\n" in _genesis_block_data(
+        copy
+    )
+
+
+@pytest.mark.parametrize(
+    ("version", "message"),
+    [
+        (3, "resolves casper.genesis-block-data.protocol-version to None, not 3"),
+        (7, "does not resolve casper.genesis-block-data.allow-pending-protocol to true"),
+    ],
+)
+def test_a_protocol_version_outside_genesis_block_data_is_refused(version, message):
+    text = "casper {\n  protocol-version = 1\n}\n"
+    with pytest.raises(ValueError, match=message):
+        protocol.session_conf_text(text, version, "rust.conf")
+
+
+def test_resource_paths_copy_base_configs_at_protocol_7_without_the_opt_in(tmp_path):
+    base = ResourcePaths.resolve()
+    rust, standalone = tmp_path / "rust.conf", tmp_path / "standalone-dev.conf"
+    for target, original in ((rust, base.rust_conf), (standalone, base.standalone_conf)):
+        target.write_text(
+            Path(original).read_text().replace("protocol-version = 1", "protocol-version = 7")
+        )
+    at_7 = dataclasses.replace(base, rust_conf=str(rust), standalone_conf=str(standalone))
+    paths = at_7.with_protocol_version(7)
+    assert paths.protocol_version == 7
+    assert paths.rust_conf != str(rust)
+    assert "allow-pending-protocol = true" in Path(paths.rust_conf).read_text()
+    assert paths.with_protocol_version(7).rust_conf == paths.rust_conf
 
 
 def _logging_handle(name, log):
@@ -92,21 +140,54 @@ def _logging_handle(name, log):
     return handle
 
 
+def _unreadable_handle(name):
+    handle = _handle(name)
+
+    def logs():
+        raise OSError("gone")
+
+    handle.logs = logs
+    return handle
+
+
+_WARNING_LOG = "WARN casper.genesis-block-data.protocol-version: protocol 7 awaits FIP approval"
+
+
 def test_the_activation_warning_is_recorded_only_for_protocol_7():
-    boot = _logging_handle(
-        "boot", "WARN casper.genesis-block-data.protocol-version: protocol 7 awaits FIP approval"
-    )
-    protocol.record_activation_warnings([boot], 1)
+    protocol.record_activation_warnings([_logging_handle("boot", _WARNING_LOG)], 1)
     assert protocol.activation_warning_summary() is None
-    protocol.record_activation_warnings([boot, _logging_handle("validator1", "INFO ready")], 7)
+
+
+def test_the_summary_names_logged_absent_and_unreadable_nodes():
+    protocol.record_activation_warnings(
+        [
+            _logging_handle("boot", _WARNING_LOG),
+            _logging_handle("validator1", "INFO ready"),
+            _unreadable_handle("validator2"),
+        ],
+        7,
+    )
     summary = protocol.activation_warning_summary()
     assert "logged by boot" in summary
-    assert "validator1" not in summary
+    assert "not observed in validator1" in summary
+    assert "log not readable for validator2" in summary
+    assert "Approved" not in summary
 
 
-def test_a_missing_activation_warning_is_reported_not_failed():
+def test_each_start_of_a_node_keeps_its_result():
+    protocol.record_activation_warnings([_unreadable_handle("boot")], 7)
     protocol.record_activation_warnings([_logging_handle("boot", "INFO ready")], 7)
-    assert "not logged" in protocol.activation_warning_summary()
+    summary = protocol.activation_warning_summary()
+    assert "not observed in boot" in summary
+    assert "log not readable for boot" in summary
+    protocol.record_activation_warnings([_logging_handle("boot", _WARNING_LOG)], 7)
+    assert protocol.activation_warning_summary().endswith("logged by boot")
+
+
+def test_a_coding_error_in_a_log_read_is_not_hidden():
+    handle = _handle("boot")
+    with pytest.raises(AttributeError):
+        protocol.record_activation_warnings([handle], 7)
 
 
 @pytest.mark.parametrize("text", ["casper {}\n", _CONF + "protocol-version = 2\n"])
@@ -194,6 +275,7 @@ def test_adopted_shard_is_checked_against_the_session_protocol(monkeypatch):
     monkeypatch.setattr(
         shard_mod, "assert_protocol_version", lambda handles, version: checked.append(version)
     )
+    monkeypatch.setattr(shard_mod, "record_activation_warnings", lambda handles, version: None)
     monkeypatch.setattr(shard_mod.Shard, "__init__", lambda self, **_kwargs: None)
     shard_mod.Shard.from_handles(None, [_handle("boot")], None, None, 7)
     assert checked == [7]

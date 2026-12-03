@@ -20,9 +20,10 @@ import atexit
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import time
-from typing import Dict, Optional, Sequence
+from typing import Dict, Optional, Sequence, Set
 
 # This module loads no gRPC code at import time: the conftest disables
 # gRPC fork support before gRPC loads, and config.py imports this module.
@@ -35,11 +36,15 @@ _SETTING = re.compile(r"^(\s*protocol-version\s*=\s*)(\d+)\s*$", re.MULTILINE)
 
 PENDING_PROTOCOL_VERSION = 7
 
-_OPT_IN = re.compile(r"^\s*allow-pending-protocol\s*=\s*(\S+)\s*$", re.MULTILINE)
+PROTOCOL_VERSION_PATH = "casper.genesis-block-data.protocol-version"
+
+OPT_IN_PATH = "casper.genesis-block-data.allow-pending-protocol"
 
 ACTIVATION_WARNING = "awaits FIP approval"
 
-_ACTIVATION_WARNINGS: Dict[str, Optional[bool]] = {}
+_ACTIVATION_WARNINGS: Dict[str, Set[Optional[bool]]] = {}
+
+_MISSING = object()
 
 
 class ProtocolVersionMismatchError(AssertionError):
@@ -72,33 +77,56 @@ def with_protocol_version(conf_text: str, version: int, source: str) -> str:
     return _SETTING.sub(lambda match: f"{match.group(1)}{version}", conf_text)
 
 
+def _resolved(conf_text: str, path: str, source: str):
+    """The value HOCON resolves at ``path`` in ``conf_text``, or ``_MISSING``."""
+    from pyhocon import ConfigFactory
+
+    try:
+        return ConfigFactory.parse_string(conf_text).get(path, _MISSING)
+    except Exception as error:
+        raise ValueError(f"{source} is not valid HOCON: {error}") from None
+
+
 def with_pending_protocol_opt_in(conf_text: str, source: str) -> str:
     """``conf_text`` with ``allow-pending-protocol = true`` on the line after
-    its ``protocol-version``, inside the same block. A file that already sets
-    the key to ``true`` is returned unchanged."""
+    its ``protocol-version``. A file whose ``OPT_IN_PATH`` already resolves to
+    ``true`` is returned unchanged. The result must resolve ``OPT_IN_PATH`` to
+    ``true``."""
     configured_protocol_version(conf_text, source)
-    values = _OPT_IN.findall(conf_text)
-    if values:
-        if values != ["true"]:
-            raise ValueError(
-                f"{source} sets allow-pending-protocol to {', '.join(values)}; a protocol "
-                f"{PENDING_PROTOCOL_VERSION} session needs exactly one allow-pending-protocol = true"
-            )
-        return conf_text
-    match = _SETTING.search(conf_text)
-    prefix = match.group(1)
-    indent = prefix[: len(prefix) - len(prefix.lstrip())].split("\n")[-1]
-    return (
-        f"{conf_text[: match.end()]}\n{indent}allow-pending-protocol = true"
-        f"{conf_text[match.end() :]}"
-    )
+    current = _resolved(conf_text, OPT_IN_PATH, source)
+    if current is True:
+        text = conf_text
+    elif current is _MISSING:
+        match = _SETTING.search(conf_text)
+        line_start = conf_text.rfind("\n", 0, match.end()) + 1
+        line = conf_text[line_start : match.end()]
+        indent = line[: len(line) - len(line.lstrip(" \t"))]
+        text = (
+            f"{conf_text[: match.end()]}\n{indent}allow-pending-protocol = true"
+            f"{conf_text[match.end() :]}"
+        )
+    else:
+        raise ValueError(
+            f"{source} sets {OPT_IN_PATH} to {current!r}; a protocol "
+            f"{PENDING_PROTOCOL_VERSION} session needs true"
+        )
+    if _resolved(text, OPT_IN_PATH, source) is not True:
+        raise ValueError(f"The session copy of {source} does not resolve {OPT_IN_PATH} to true")
+    return text
 
 
 def session_conf_text(conf_text: str, version: int, source: str) -> str:
-    """The per-session copy of ``conf_text`` for protocol ``version``."""
+    """The per-session copy of ``conf_text`` for protocol ``version``. The
+    copy must resolve ``PROTOCOL_VERSION_PATH`` to ``version``."""
     text = with_protocol_version(conf_text, version, source)
     if version == PENDING_PROTOCOL_VERSION:
         text = with_pending_protocol_opt_in(text, source)
+    resolved = _resolved(text, PROTOCOL_VERSION_PATH, source)
+    if resolved != version:
+        raise ValueError(
+            f"The session copy of {source} resolves {PROTOCOL_VERSION_PATH} to "
+            f"{None if resolved is _MISSING else resolved!r}, not {version}"
+        )
     return text
 
 
@@ -135,43 +163,49 @@ def reported_protocol_version(host: str, grpc_port: int) -> int:
 
 def activation_warnings(handles) -> dict:
     """For each node in ``handles``, whether its log has the protocol
-    activation warning ("awaits FIP approval"). Only a node that creates or
-    approves a genesis logs it, and an Approved build logs none, so a missing
-    warning is data, not a failure."""
+    activation warning ("awaits FIP approval"), or ``None`` if its log cannot
+    be read. A missing warning is data, not a failure."""
     found = {}
     for handle in handles:
         try:
             found[handle.name] = ACTIVATION_WARNING in handle.logs()
-        except Exception:
+        except (OSError, RuntimeError, subprocess.SubprocessError):
             found[handle.name] = None
     return found
 
 
 def record_activation_warnings(handles, version: int) -> None:
     """Record ``activation_warnings`` for a protocol 7 session's nodes, for
-    the session summary. A node name seen more than once counts as logged if
-    any of its starts logged the warning."""
+    the session summary. Each start of a node name adds one result."""
     if version != PENDING_PROTOCOL_VERSION:
         return
     for name, logged in activation_warnings(handles).items():
-        _ACTIVATION_WARNINGS[name] = bool(_ACTIVATION_WARNINGS.get(name)) or logged
+        _ACTIVATION_WARNINGS.setdefault(name, set()).add(logged)
 
 
 def activation_warning_summary() -> Optional[str]:
     """One line on which nodes logged the activation warning, or ``None`` if
-    no protocol 7 node started in this process."""
+    no protocol 7 node started in this process. A node counts as logged if
+    any of its starts logged the warning."""
     if not _ACTIVATION_WARNINGS:
         return None
-    logged = sorted(name for name, value in _ACTIVATION_WARNINGS.items() if value)
-    unread = sorted(name for name, value in _ACTIVATION_WARNINGS.items() if value is None)
+    logged = sorted(name for name, seen in _ACTIVATION_WARNINGS.items() if True in seen)
+    absent = sorted(
+        name for name, seen in _ACTIVATION_WARNINGS.items() if False in seen and True not in seen
+    )
+    unread = sorted(
+        name for name, seen in _ACTIVATION_WARNINGS.items() if None in seen and True not in seen
+    )
+    parts = []
     if logged:
-        line = f"logged by {', '.join(logged)}"
-    else:
-        line = "not logged (an Approved build, or no node created a genesis)"
+        parts.append(f"logged by {', '.join(logged)}")
+    if absent:
+        parts.append(f"not observed in {', '.join(absent)}")
     if unread:
-        line += f"; log not readable for {', '.join(unread)}"
+        parts.append(f"log not readable for {', '.join(unread)}")
     return (
-        f"protocol {PENDING_PROTOCOL_VERSION} activation warning ({ACTIVATION_WARNING!r}): {line}"
+        f"protocol {PENDING_PROTOCOL_VERSION} activation warning ({ACTIVATION_WARNING!r}): "
+        f"{'; '.join(parts)}"
     )
 
 
