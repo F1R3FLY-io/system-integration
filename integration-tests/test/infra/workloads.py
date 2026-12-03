@@ -6,6 +6,12 @@ whose deploys touch shared state install it in ``prepare`` and confirm the
 result in ``verify``, so a run that finalized every deploy but produced the
 wrong state is not reported as capacity. A deploy's own result is read by
 ``observe`` at the block it finalized in.
+
+From protocol 7, a block does not execute its own deploys: a later block
+applies them, so the block that carries a deploy never has its effect or its
+cost. A deploy's result is then read at the reading node's last finalized
+block, and read again until it appears. Its cost and outcome come from the
+node's receipt for the deploy.
 """
 
 from __future__ import annotations
@@ -66,6 +72,86 @@ def executed_cost(node, deploy_id: str, block_hash: str) -> int:
     return next(d.cost for d in block.deploys if d.sig == deploy_id)
 
 
+LATER_EXECUTION_PROTOCOL = 7
+
+_EXECUTED_READ_TIMEOUT = 60.0
+
+_EXECUTED_READ_INTERVAL = 2.0
+
+
+def executes_later(protocol_version: int) -> bool:
+    """Whether a block at ``protocol_version`` leaves its deploys to a later block."""
+    return protocol_version >= LATER_EXECUTION_PROTOCOL
+
+
+def finalized_block(node) -> str:
+    """The hash of ``node``'s last finalized block."""
+    return node.last_finalized_block().blockInfo.blockHash
+
+
+def receipt_cost(
+    node,
+    deploy_id: str,
+    timeout: float = _EXECUTED_READ_TIMEOUT,
+    interval: float = _EXECUTED_READ_INTERVAL,
+) -> Optional[int]:
+    """The phlo a deploy used, from ``node``'s receipt for it, at a protocol
+    whose blocks execute their deploys later. None when the node no longer
+    keeps the record, or when the receipt is a later copy that did not run
+    (``NotRun``): the deploy's finalization status decides then. DeployError
+    when the deploy ran and did not complete, or did not execute in
+    ``timeout``."""
+    deadline = time.monotonic() + timeout
+    while True:
+        answer = node.api_get(f"/deploy/offered/{deploy_id}/receipt", timeout=30)
+        status = answer.get("status")
+        if status == "notRetained":
+            return None
+        if status == "executed":
+            receipt = answer.get("receipt") or {}
+            outcome = str(receipt.get("outcome", ""))
+            if outcome.startswith("NotRun"):
+                return None
+            if outcome != "Completed":
+                raise DeployError(f"deploy {deploy_id[:16]} executed with outcome {outcome}")
+            return int(receipt["commPhlo"]) + int(receipt["computePhlo"])
+        if status not in ("ordered", "pending") or time.monotonic() >= deadline:
+            raise DeployError(f"deploy {deploy_id[:16]} receipt status {status}, not executed")
+        time.sleep(interval)
+
+
+def deploy_cost(node, deploy_id: str, block_hash: str, protocol_version: int) -> Optional[int]:
+    """The cost of a finalized deploy: from its block (``executed_cost``),
+    or from its receipt (``receipt_cost``) at a protocol whose blocks execute
+    their deploys later."""
+    if executes_later(protocol_version):
+        return receipt_cost(node, deploy_id)
+    return executed_cost(node, deploy_id, block_hash)
+
+
+def observe_executed(
+    workload: "Workload",
+    node,
+    deploy_id: str,
+    index: int,
+    block_hash: str,
+    protocol_version: int,
+    timeout: float = _EXECUTED_READ_TIMEOUT,
+    interval: float = _EXECUTED_READ_INTERVAL,
+) -> Optional[str]:
+    """``workload.observe`` for a finalized deploy. At a protocol whose blocks
+    execute their deploys later, it reads at ``node``'s last finalized block
+    and reads again until the result is correct or ``timeout`` passes."""
+    if not executes_later(protocol_version):
+        return workload.observe(node, deploy_id, index, block_hash)
+    deadline = time.monotonic() + timeout
+    while True:
+        problem = workload.observe(node, deploy_id, index, finalized_block(node))
+        if problem is None or time.monotonic() >= deadline:
+            return problem
+        time.sleep(interval)
+
+
 def _canonical_block(node, deploy_id: str) -> str:
     """The block the node's canonical state holds the deploy in."""
     block_hash = node.deploy_status(deploy_id).latestBlockHash.hex()
@@ -91,6 +177,20 @@ class SetupContext:
     all_nodes: Sequence
     timeout: float
     vabn: VabnSource
+    protocol_version: int = 1
+
+    def deploy_value(self, deploy_id: str):
+        """What a finalized deploy sent on its deploy-id channel, read on
+        ``node``. At a protocol whose blocks execute their deploys later, it
+        reads at the node's last finalized block until a value appears."""
+        if not executes_later(self.protocol_version):
+            return _deploy_value(self.node, deploy_id, _canonical_block(self.node, deploy_id))
+        deadline = time.monotonic() + _EXECUTED_READ_TIMEOUT
+        while True:
+            value = _deploy_value(self.node, deploy_id, finalized_block(self.node))
+            if value is not None or time.monotonic() >= deadline:
+                return value
+            time.sleep(_EXECUTED_READ_INTERVAL)
 
     def deploy_and_wait(self, term: str, phlo_limit: int) -> str:
         """Deploy ``term`` and wait until every node reports it Finalized."""
@@ -329,7 +429,7 @@ class CallWorkload(Workload):
             [_INSTALL_TERM] * self._contracts, InstallWorkload._PHLO_LIMIT
         )
         for deploy_id in deploy_ids:
-            uri = _deploy_value(setup.node, deploy_id, _canonical_block(setup.node, deploy_id))
+            uri = setup.deploy_value(deploy_id)
             if not (isinstance(uri, str) and uri.startswith("rho:id:")):
                 raise AssertionError(f"contract install reported {uri!r}, not a registry URI")
             self._uris.append(uri)

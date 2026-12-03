@@ -40,7 +40,7 @@ from .metrics import (
     scrape_gauges,
 )
 from .polling import wait_for_lfb_converged
-from .workloads import SetupContext, Workload, executed_cost
+from .workloads import SetupContext, Workload, deploy_cost, observe_executed
 
 # Rise per minute, from a step's first half to its second, beyond which a depth
 # is still growing.
@@ -456,12 +456,16 @@ def _final_latencies(tracker: LifecycleTracker, phase: str) -> dict:
     }
 
 
-def _read_outcome(node, workload: Workload, record, block_hash: str):
-    """A finalized deploy read on ``node`` at its block: (what is wrong with
-    it, or None; its cost, or None when it could not be read)."""
+def _read_outcome(node, workload: Workload, record, block_hash: str, protocol_version: int = 1):
+    """A finalized deploy read on ``node``: (what is wrong with it, or None;
+    its cost, or None when it could not be read). It reads at the deploy's
+    block, or after the deploy executed at a protocol whose blocks execute
+    their deploys later (``workloads.executes_later``)."""
     try:
-        cost = executed_cost(node, record.deploy_id, block_hash)
-        problem = workload.observe(node, record.deploy_id, record.index, block_hash)
+        cost = deploy_cost(node, record.deploy_id, block_hash, protocol_version)
+        problem = observe_executed(
+            workload, node, record.deploy_id, record.index, block_hash, protocol_version
+        )
     except Exception as exc:
         return f"{record.kind} {record.deploy_id[:16]}: {exc}", None
     return (None if problem is None else f"{record.kind} {record.deploy_id[:16]}: {problem}"), cost
@@ -501,6 +505,7 @@ def run_load(
     spread: bool = False,
     out: Optional[str] = None,
     wait_for_baseline: bool = True,
+    protocol_version: int = 1,
 ) -> LoadRun:
     """Run ``steps`` of ``workload`` against ``shard``, signed by ``senders``.
 
@@ -512,6 +517,8 @@ def run_load(
     lines, deploys beside it as ``<out>-deploys.jsonl``) when given. Unless
     ``wait_for_baseline`` is off, the run starts once every node has
     finalized a block and all are within 5 heights of each other.
+    ``protocol_version`` is the shard's Casper protocol, which decides where
+    each deploy's result and cost are read.
     """
     named_validators = shard.named_validators
     validators = list(named_validators.values())
@@ -532,7 +539,12 @@ def run_load(
     vabn = VabnSource(validators)
     workload.prepare(
         SetupContext(
-            node=node, key=key, all_nodes=shard.all_nodes, timeout=timeouts.finalization, vabn=vabn
+            node=node,
+            key=key,
+            all_nodes=shard.all_nodes,
+            timeout=timeouts.finalization,
+            vabn=vabn,
+            protocol_version=protocol_version,
         )
     )
 
@@ -556,7 +568,7 @@ def run_load(
     tracker.on_finalized(
         readonly.name,
         lambda record, block_hash: outcome_reads.append(
-            readers.submit(_read_outcome, readonly, workload, record, block_hash)
+            readers.submit(_read_outcome, readonly, workload, record, block_hash, protocol_version)
         ),
     )
     tracker.start_lfb_monitor()
