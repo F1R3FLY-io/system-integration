@@ -106,7 +106,7 @@ Each worker gets a non-overlapping host port range automatically. No coordinatio
 | `--monitor` | Sample Docker resource usage (peak memory, CPU) across all framework containers. Report embedded in `report.json`. (Docker provider only.) |
 | `--timeout-scale <f>` | Multiplier for every derived timeout. Use `1.5`–`2.0` on slow CI runners. |
 | `--readonly-history-blocks <n>` | Blocks of history built before the observer attaches in the readonly catch-up regression (default 40). Raise it to make catch-up deeper; each block costs one propose round trip. |
-| `--protocol-version <n>` | Casper protocol version the session's nodes run (default: `$F1R3FLY_PROTOCOL_VERSION`, else the version `conf/rust.conf` sets, which is 1). Another version runs the nodes from per-session copies of `conf/rust.conf` and `conf/standalone-dev.conf` with only `protocol-version` changed. Every node must report the version when it starts, or the test fails. Tests written for another protocol are deselected, not skipped; see [Protocol 7 suite](#protocol-7-suite). |
+| `--protocol-version <n>` | Casper protocol version the session's nodes run (default: `$F1R3FLY_PROTOCOL_VERSION`, else the version `conf/rust.conf` sets, which is 1). Another version runs the nodes from per-session copies of `conf/rust.conf` and `conf/standalone-dev.conf` with `protocol-version` changed. A protocol 7 copy also sets `allow-pending-protocol = true`; see [Protocol 7 suite](#protocol-7-suite). Every node must report the version when it starts, or the test fails. Tests written for another protocol are deselected, not skipped; see [Protocol 7 suite](#protocol-7-suite). |
 
 ---
 
@@ -119,6 +119,22 @@ F1R3FLY_NODE_BINARY=/path/to/protocol-7/node \
   poetry run pytest $(cat integration-tests/test/protocol-7-suite.txt) \
   --protocol-version 7 --provider=subprocess
 ```
+
+### Activation states
+
+The node's protocol 7 activation row (`PROTOCOL_V7_ACTIVATION` in f1r3node-rust) has three states:
+
+| State | Default genesis protocol | Protocol 7 genesis | Startup warning |
+|-------|--------------------------|--------------------|-----------------|
+| Pending | 1 | Needs `casper.genesis-block-data.allow-pending-protocol = true` | "awaits FIP approval" |
+| Testing | 7 | No opt-in needed | "awaits FIP approval" |
+| Approved | 7 | No opt-in needed | None |
+
+The node checks the opt-in only on a node that creates or approves a genesis (ceremony master or genesis validator). Without it, a Pending build refuses to start a protocol 7 genesis. ca-canary builds use Testing.
+
+With `--protocol-version 7`, each per-session config copy sets `protocol-version = 7` and `allow-pending-protocol = true` inside `genesis-block-data`, so the suite runs against Pending, Testing and Approved builds. A node that does not know the key ignores it. A committed config that already sets `allow-pending-protocol` to a value other than `true` stops the session with an error. The committed configs stay at protocol 1 and do not set the key.
+
+At the end of a protocol 7 session, the summary shows which nodes logged the "awaits FIP approval" warning. A missing warning does not fail a test, because an Approved build logs none. Under xdist, each worker keeps its own record, so the summary can be empty.
 
 The copies live in a temporary `f1r3fly-protocol-<N>-*` directory, removed when the session exits. A node that reports another version fails at startup with a message that names it, so a wrong build never passes. A shard adopted with `--skip-setup` is checked the same way. CI runs it with the manual `Protocol 7 suite` workflow (`.github/workflows/protocol-7.yml`), given a protocol 7 image.
 

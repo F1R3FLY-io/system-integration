@@ -39,6 +39,7 @@ from .infra.node_capabilities import (
 from .infra.ports import PortAllocator
 from .infra.protocol import (
     PROTOCOL_VERSION_ENV,
+    activation_warning_summary,
     configured_protocol_version,
     parse_protocol_version,
 )
@@ -1024,3 +1025,9 @@ def resource_monitor(request):
     logging.info(monitor.report())
     if monitor.breach is not None:
         pytest.fail(monitor.breach, pytrace=False)
+
+
+def pytest_terminal_summary(terminalreporter):
+    summary = activation_warning_summary()
+    if summary:
+        terminalreporter.write_line(summary)

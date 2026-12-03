@@ -35,6 +35,80 @@ def test_with_protocol_version_changes_only_that_setting():
     assert changed == _CONF.replace("protocol-version = 1", "protocol-version = 7")
 
 
+@pytest.fixture(autouse=True)
+def _no_recorded_activation_warnings(monkeypatch):
+    monkeypatch.setattr(protocol, "_ACTIVATION_WARNINGS", {})
+
+
+def _genesis_block_data(text):
+    start = text.index("genesis-block-data {")
+    return text[start : text.index("}", start)]
+
+
+def test_a_protocol_1_copy_adds_no_pending_protocol_opt_in():
+    assert protocol.session_conf_text(_CONF, 1, "rust.conf") == _CONF
+
+
+def test_a_protocol_7_copy_sets_the_opt_in_once_inside_genesis_block_data():
+    copy = protocol.session_conf_text(_CONF, 7, "rust.conf")
+    assert protocol.configured_protocol_version(copy, "copy") == 7
+    assert copy.count("allow-pending-protocol") == 1
+    assert "    protocol-version = 7\n    allow-pending-protocol = true\n" in _genesis_block_data(
+        copy
+    )
+    assert copy.replace("\n    allow-pending-protocol = true", "") == _CONF.replace(
+        "protocol-version = 1", "protocol-version = 7"
+    )
+
+
+def test_a_protocol_7_copy_keeps_an_opt_in_the_file_already_sets():
+    text = _CONF.replace(
+        "    protocol-version = 1\n",
+        "    protocol-version = 1\n    allow-pending-protocol = true\n",
+    )
+    copy = protocol.session_conf_text(text, 7, "rust.conf")
+    assert copy.count("allow-pending-protocol") == 1
+    assert copy == text.replace("protocol-version = 1", "protocol-version = 7")
+
+
+@pytest.mark.parametrize("value", ["false", "yes"])
+def test_a_protocol_7_copy_refuses_another_opt_in_value(value):
+    text = _CONF.replace("  }\n}", f"    allow-pending-protocol = {value}\n  }}\n}}")
+    with pytest.raises(ValueError, match=f"rust.conf sets allow-pending-protocol to {value}"):
+        protocol.session_conf_text(text, 7, "rust.conf")
+
+
+def test_a_protocol_7_copy_refuses_a_repeated_opt_in():
+    text = _CONF.replace(
+        "  }\n}", "    allow-pending-protocol = true\n    allow-pending-protocol = true\n  }\n}"
+    )
+    with pytest.raises(ValueError, match="exactly one allow-pending-protocol = true"):
+        protocol.session_conf_text(text, 7, "rust.conf")
+
+
+def _logging_handle(name, log):
+    handle = _handle(name)
+    handle.logs = lambda: log
+    return handle
+
+
+def test_the_activation_warning_is_recorded_only_for_protocol_7():
+    boot = _logging_handle(
+        "boot", "WARN casper.genesis-block-data.protocol-version: protocol 7 awaits FIP approval"
+    )
+    protocol.record_activation_warnings([boot], 1)
+    assert protocol.activation_warning_summary() is None
+    protocol.record_activation_warnings([boot, _logging_handle("validator1", "INFO ready")], 7)
+    summary = protocol.activation_warning_summary()
+    assert "logged by boot" in summary
+    assert "validator1" not in summary
+
+
+def test_a_missing_activation_warning_is_reported_not_failed():
+    protocol.record_activation_warnings([_logging_handle("boot", "INFO ready")], 7)
+    assert "not logged" in protocol.activation_warning_summary()
+
+
 @pytest.mark.parametrize("text", ["casper {}\n", _CONF + "protocol-version = 2\n"])
 def test_a_config_must_set_protocol_version_exactly_once(text):
     with pytest.raises(ValueError, match="exactly once"):
@@ -65,9 +139,15 @@ def test_resource_paths_copy_the_configs_for_another_version():
         assert copy != original
         text = Path(copy).read_text()
         assert protocol.configured_protocol_version(text, copy) == 7
-        assert text == Path(original).read_text().replace(
-            "protocol-version = 1", "protocol-version = 7"
-        )
+        assert text.count("allow-pending-protocol") == 1
+        assert text.replace("\n    allow-pending-protocol = true", "") == Path(
+            original
+        ).read_text().replace("protocol-version = 1", "protocol-version = 7")
+
+
+def test_base_configs_do_not_set_the_pending_protocol_opt_in():
+    for name in ("rust.conf", "standalone-dev.conf"):
+        assert "allow-pending-protocol" not in (REPO_ROOT / "conf" / name).read_text()
 
 
 def _handle(name):

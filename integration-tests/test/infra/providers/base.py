@@ -21,7 +21,7 @@ import requests
 import typing_extensions
 
 from ..config import NodeConfig, ShardConfig
-from ..protocol import assert_protocol_version
+from ..protocol import assert_protocol_version, record_activation_warnings
 from ..types import PortMapping
 
 logger = logging.getLogger(__name__)
@@ -413,6 +413,7 @@ def wait_for_handles_or_archive(
             )
         if protocol_version is not None:
             assert_protocol_version(handles, protocol_version)
+            record_activation_warnings(handles, protocol_version)
     except Exception:
         archive_handles(handles, archive_dir)
         raise
