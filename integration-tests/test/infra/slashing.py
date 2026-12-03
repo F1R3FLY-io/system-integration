@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 _HEX_LIST = r"[0-9a-f]+(?:, [0-9a-f]+)*"
 _MERGE_REJECTION = re.compile(
@@ -121,6 +121,48 @@ class Reissues:
         )
 
 
+def pre_state_stake(client, offender_hex: str, block_hash: str) -> Union[int, str]:
+    """The offender's stake in the pre-state of ``block_hash``, or the error
+    of the read. ``client`` is a pyf1r3fly client of a read-only node. The
+    read runs PoS ``getBonds`` on the block's ``preStateHash``, the state
+    that the block's deploys and the proposer's slash filter used. A "block
+    not found" error can mean that block-store GC deleted the block."""
+    from f1r3fly.par import par_as_map
+    from f1r3fly.pos import READ_RHO_TPL, render_contract_template
+
+    term = render_contract_template(READ_RHO_TPL, {"method": "getBonds"})
+    try:
+        result = client.exploratory_deploy(term, block_hash, usePreStateHash=True)
+        return int(par_as_map(result[0]).get(offender_hex, 0))
+    except Exception as exc:
+        return f"{type(exc).__name__}: {exc}"
+
+
+def assert_reissues_allowed(pre_state_stakes: Mapping[str, Union[int, str]], context: str) -> None:
+    """Fail unless the offender still had stake in the pre-state of each
+    block that slashes it on top of a slashing ancestor.
+
+    ``pre_state_stakes`` maps each such block's hash to the offender's stake
+    in the block's pre-state, or to the error of a read that failed. The
+    proposer slashes a validator only if it has stake in that state, so a
+    reissue with stake there is the reissue that the specification permits:
+    the merge that made the pre-state did not keep the earlier slash. Stake
+    0 means the slash had taken effect, and a failed read leaves the reissue
+    unexplained. Both fail."""
+    took_effect = sorted(
+        h[:10] for h, stake in pre_state_stakes.items() if isinstance(stake, int) and stake <= 0
+    )
+    unread = sorted(
+        f"{h[:10]}: {stake}" for h, stake in pre_state_stakes.items() if not isinstance(stake, int)
+    )
+    problems = []
+    if took_effect:
+        problems.append(f"slashed again with no stake in the pre-state of {took_effect}")
+    if unread:
+        problems.append(f"the pre-state stake could not be read for {unread}")
+    assert not problems, f"{context}: {'; '.join(problems)}"
+
+
 def classify_reissues(
     slashing: Sequence[Tuple[str, Optional[str]]],
     parents: Mapping[str, Sequence[str]],
@@ -134,15 +176,15 @@ def classify_reissues(
 
     - After a merge rejection: the merge of the block's parents rejected the
       ancestor's slash. The node logs this only with the parents of the merge.
-    - After the slash took effect: no merge rejected the ancestor's slash, or
-      the block has more than one parent and the merge of its parents did
-      not reject it. The pre-state had the slash, so the proposer slashed
-      again.
+    - After the slash took effect: no merge rejected the ancestor's slash.
+      The pre-state had the slash, so the proposer slashed again.
     - Unknown: a merge rejected the ancestor's slash, and the log does not
-      show that this block's pre-state lacked it.
+      show whether this block's pre-state had it. A merge of other parents
+      logs nothing when a parent's own pre-state already lacked the slash,
+      so a missing line for the block's parent set does not show that the
+      slash took effect.
     """
     rejected = {prefix[:16] for r in rejections for prefix in r.carriers}
-    with_parents = any(r.parents is not None for r in rejections)
     after_rejection, duplicates, unknown = [], [], []
     for block_hash, ancestor in slashing:
         if ancestor is None:
@@ -154,8 +196,6 @@ def classify_reissues(
         own = frozenset(p[:16] for p in parents.get(block_hash, ()))
         if any(r.parents == own and ancestor[:16] in r.carriers for r in rejections):
             after_rejection.append(label)
-        elif with_parents and len(own) > 1:
-            duplicates.append(label)
         else:
             unknown.append(label)
     return Reissues(

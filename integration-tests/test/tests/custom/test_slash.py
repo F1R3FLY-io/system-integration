@@ -21,7 +21,7 @@ import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 import pytest
 from f1r3fly import crypto, token_amount
@@ -60,10 +60,12 @@ from ...infra.polling import poll_until, wait_for_block_visible, wait_for_log_ma
 from ...infra.providers.docker import DockerProvider
 from ...infra.shard import Shard
 from ...infra.slashing import (
+    assert_reissues_allowed,
     classify_reissues,
     epoch_boundaries,
     merge_rejections,
     moved_once,
+    pre_state_stake,
     zero_stake_members,
 )
 from ...infra.types import ValidatorIdentity
@@ -473,8 +475,9 @@ def _assert_slashed_once_everywhere(
     finalized stake and the committee then agree everywhere.
 
     Honest proposers that each see the evidence first slash in parallel
-    blocks, and the merge keeps one; no block may slash again on top of a
-    block that already did."""
+    blocks, and the merge keeps one. A block may slash again on top of a
+    block that already did only if the offender still has stake in the
+    block's pre-state."""
     blocks = poll_until(
         predicate=lambda: _finalized_slashes(client, ro, since).get(evidence),
         timeout=timeouts.finalization * 5,
@@ -485,6 +488,11 @@ def _assert_slashed_once_everywhere(
         assert_block_finalized_on_all_nodes(nodes, block_hash, timeout=timeouts.finalization * 5)
     _await_finalized_stake(ro, expected_stake, timeouts, f"after slashing {offender.name}")
     _assert_committee_agreed(nodes, _staked(expected_stake), timeouts)
+    pre_state_stakes: Dict[str, Union[int, str]] = {}
+    try:
+        _read_pre_state_stakes(client, ro, offender, evidence, since, pre_state_stakes)
+    except Exception as exc:
+        logging.warning("early reissue scan for %s failed: %s", offender.name, exc)
     settled = assert_chain_advances(
         nodes,
         ro.last_finalized_block().blockInfo.blockNumber + 10,
@@ -503,6 +511,7 @@ def _assert_slashed_once_everywhere(
         on_ancestor = [h[:10] for h, ancestor in reissues if ancestor is not None]
         if on_ancestor:
             _REISSUES_SEEN.append(f"{offender.name} slashed again in {on_ancestor}")
+        _record_pre_state_stakes(ro, offender, reissues, pre_state_stakes)
         rejections = {node.name: merge_rejections(node.iter_log_lines()) for node in nodes}
         parents = {
             block_hash: [p.hex() for p in _fetch(client, block_hash, ro).header.parentsHashList]
@@ -513,8 +522,9 @@ def _assert_slashed_once_everywhere(
             reissues, parents, [r for rs in rejections.values() for r in rs]
         )
         report = (
-            f"reissue data for {offender.name}: {classified.summary()}; merge rejections "
-            f"per node {dict((name, len(cs)) for name, cs in rejections.items())}"
+            f"reissue data for {offender.name}: {classified.summary()}; offender stake in "
+            f"the pre-state {dict((h[:10], s) for h, s in pre_state_stakes.items())}; merge "
+            f"rejections per node {dict((name, len(cs)) for name, cs in rejections.items())}"
         )
     except Exception as exc:
         scan_error = exc
@@ -524,11 +534,40 @@ def _assert_slashed_once_everywhere(
         raise AssertionError(f"{failure}; {report}") from failure
     if scan_error is not None:
         raise scan_error
-    for block_hash, repeated in reissues:
-        assert repeated is None, (
-            f"{offender.name} was slashed again in {block_hash[:10]} on top of "
-            f"{repeated[:10]}, finalized up to #{settled}; {report}"
-        )
+    on_top = [f"{h[:10]} on top of {a[:10]}" for h, a in reissues if a is not None]
+    assert_reissues_allowed(
+        pre_state_stakes,
+        f"{offender.name} was slashed again ({', '.join(on_top)}), "
+        f"finalized up to #{settled}; {report}",
+    )
+
+
+def _read_pre_state_stakes(
+    client: NodeClient,
+    ro: Node,
+    offender,
+    evidence: Evidence,
+    since: int,
+    stakes: Dict[str, Union[int, str]],
+) -> None:
+    """Record the offender's pre-state stake for each reissue finalized so
+    far. Block-store GC can delete the body of a block that is deeper than
+    about 35 blocks below the finalized floor, so the suite reads each
+    pre-state as soon as it finds the reissue."""
+    _record_pre_state_stakes(ro, offender, _reissues(client, ro, evidence, since), stakes)
+
+
+def _record_pre_state_stakes(
+    ro: Node,
+    offender,
+    reissues: Sequence[Tuple[str, Optional[str]]],
+    stakes: Dict[str, Union[int, str]],
+) -> None:
+    """Add the pre-state stake of each reissue in ``reissues`` that
+    ``stakes`` does not have yet."""
+    for block_hash, ancestor in reissues:
+        if ancestor is not None and block_hash not in stakes:
+            stakes[block_hash] = pre_state_stake(ro.pos.client, offender.public_hex, block_hash)
 
 
 def _reissues(
