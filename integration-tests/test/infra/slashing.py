@@ -10,11 +10,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 _HEX_LIST = r"[0-9a-f]+(?:, [0-9a-f]+)*"
 _MERGE_REJECTION = re.compile(
-    rf"DagMerger rejected (\d+) slashes(?: \(parents \[({_HEX_LIST})\], base ([0-9a-f]+)\))?: "
+    rf"DagMerger rejected (\d+) slashes(?: \(parents \[({_HEX_LIST})\], base [0-9a-f]+\))?: "
     rf"({_HEX_LIST})"
 )
 
@@ -69,14 +69,12 @@ class MergeRejection:
     ``carriers`` holds the first 16 hex characters of the hash of each block
     whose slash the merge rejected. A slash deploy's id is the hash of the
     block that carries it and a slash marker. ``parents`` holds the same
-    prefixes for the parents of the merge, in the order of the log, and
-    ``base`` the prefix of the base of the merge. Both are ``None`` if the
-    node build does not log them.
+    prefixes for the parents of the merge, or ``None`` if the node build
+    does not log them.
     """
 
     carriers: Tuple[str, ...]
-    parents: Optional[Tuple[str, ...]] = None
-    base: Optional[str] = None
+    parents: Optional[FrozenSet[str]] = None
 
 
 def merge_rejections(lines: Iterable[str]) -> List[MergeRejection]:
@@ -87,14 +85,13 @@ def merge_rejections(lines: Iterable[str]) -> List[MergeRejection]:
         match = _MERGE_REJECTION.search(line)
         if match is None:
             continue
-        count, parents, base, carriers = match.groups()
+        count, parents, carriers = match.group(1), match.group(2), match.group(3)
         prefixes = tuple(carriers.split(", "))
         assert len(prefixes) == int(count), f"malformed merge rejection: {line}"
         found.append(
             MergeRejection(
                 carriers=prefixes,
-                parents=None if parents is None else tuple(parents.split(", ")),
-                base=base,
+                parents=None if parents is None else frozenset(parents.split(", ")),
             )
         )
     return found
@@ -124,81 +121,86 @@ class Reissues:
         )
 
 
-def assert_reissues_allowed(classified: Reissues, context: str) -> None:
-    """Fail unless each slash on a slashing ancestor came after a merge
-    rejection. The specification permits that reissue: the merge that gave
-    the block its pre-state rejected the ancestor's slash, so the offender
-    kept its bond there. A reissue after the slash took effect, or one that
-    the log cannot explain, fails."""
+def pre_state_stake(client, offender_hex: str, block_hash: str) -> Union[int, str]:
+    """The offender's stake in the pre-state of ``block_hash``, or the error
+    of the read. ``client`` is a pyf1r3fly client of a read-only node. The
+    read runs PoS ``getBonds`` on the block's ``preStateHash``, the state
+    that the block's deploys and the proposer's slash filter used. A "block
+    not found" error can mean that block-store GC deleted the block."""
+    from f1r3fly.par import par_as_map
+    from f1r3fly.pos import READ_RHO_TPL, render_contract_template
+
+    term = render_contract_template(READ_RHO_TPL, {"method": "getBonds"})
+    try:
+        result = client.exploratory_deploy(term, block_hash, usePreStateHash=True)
+        return int(par_as_map(result[0]).get(offender_hex, 0))
+    except Exception as exc:
+        return f"{type(exc).__name__}: {exc}"
+
+
+def assert_reissues_allowed(pre_state_stakes: Mapping[str, Union[int, str]], context: str) -> None:
+    """Fail unless the offender still had stake in the pre-state of each
+    block that slashes it on top of a slashing ancestor.
+
+    ``pre_state_stakes`` maps each such block's hash to the offender's stake
+    in the block's pre-state, or to the error of a read that failed. The
+    proposer slashes a validator only if it has stake in that state, so a
+    reissue with stake there is the reissue that the specification permits:
+    the merge that made the pre-state did not keep the earlier slash. Stake
+    0 means the slash had taken effect, and a failed read leaves the reissue
+    unexplained. Both fail."""
+    took_effect = sorted(
+        h[:10] for h, stake in pre_state_stakes.items() if isinstance(stake, int) and stake <= 0
+    )
+    unread = sorted(
+        f"{h[:10]}: {stake}" for h, stake in pre_state_stakes.items() if not isinstance(stake, int)
+    )
     problems = []
-    if classified.duplicates:
-        problems.append(f"slashed again after the slash took effect in {classified.duplicates}")
-    if classified.unknown:
-        problems.append(f"slashed again with no logged merge rejection in {classified.unknown}")
+    if took_effect:
+        problems.append(f"slashed again with no stake in the pre-state of {took_effect}")
+    if unread:
+        problems.append(f"the pre-state stake could not be read for {unread}")
     assert not problems, f"{context}: {'; '.join(problems)}"
 
 
-@dataclass(frozen=True)
-class Reissue:
-    """A finalized block that slashes for an evidence that one or more of
-    its ancestors already slashed.
-
-    ``parents`` holds the block's parent hashes in block order. The first is
-    the main parent, which the node uses as the base of the merge that
-    builds the block's pre-state. ``ancestors`` holds the slashing blocks
-    among the block's ancestors, and ``in_base`` holds those that are the
-    main parent or its ancestors. ``base_stake`` is the offender's stake in
-    the main parent's post-state.
-    """
-
-    block_hash: str
-    parents: Tuple[str, ...]
-    ancestors: FrozenSet[str]
-    in_base: FrozenSet[str]
-    base_stake: int
-
-
 def classify_reissues(
-    slashing: Sequence[str],
-    reissues: Sequence[Reissue],
+    slashing: Sequence[Tuple[str, Optional[str]]],
+    parents: Mapping[str, Sequence[str]],
     rejections: Sequence[MergeRejection],
 ) -> Reissues:
-    """Classify each reissue against the merge rejections. ``slashing``
-    holds every finalized block that slashes the evidence.
+    """Classify each finalized slashing block, given as ``(block hash, its
+    slashing ancestor or None)``, against the merge rejections.
 
-    A block's pre-state is its main parent's post-state and the merge of
-    the branches outside the main parent's lineage. The node logs a
-    rejection with the parents of the merge, in block order, and its base.
+    ``parents`` maps each block on a slashing ancestor to its parent hashes.
+    A block's pre-state is the merge of its parents.
 
-    - After a merge rejection: the offender still has stake in the main
-      parent's post-state, and a log line for the block's own merge (the
-      same parents in the same order, and the main parent as the base)
-      rejects the slash of each slashing ancestor outside the main
-      parent's lineage. The pre-state does not have the slash.
-    - After the slash took effect: the offender has no stake in the main
-      parent's post-state, or no merge rejected the slash of a slashing
-      ancestor outside the main parent's lineage. The pre-state has the
-      slash.
-    - Unknown: the log does not show that the block's own merge rejected
-      each of those slashes.
+    - After a merge rejection: the merge of the block's parents rejected the
+      ancestor's slash. The node logs this only with the parents of the merge.
+    - After the slash took effect: no merge rejected the ancestor's slash.
+      The pre-state had the slash, so the proposer slashed again.
+    - Unknown: a merge rejected the ancestor's slash, and the log does not
+      show whether this block's pre-state had it. A merge of other parents
+      logs nothing when a parent's own pre-state already lacked the slash,
+      so a missing line for the block's parent set does not show that the
+      slash took effect.
     """
     rejected = {prefix[:16] for r in rejections for prefix in r.carriers}
     after_rejection, duplicates, unknown = [], [], []
-    for reissue in reissues:
-        label = reissue.block_hash[:10]
-        merged = [a[:16] for a in sorted(reissue.ancestors - reissue.in_base)]
-        if reissue.base_stake <= 0 or any(a not in rejected for a in merged):
+    for block_hash, ancestor in slashing:
+        if ancestor is None:
+            continue
+        label = block_hash[:10]
+        if ancestor[:16] not in rejected:
             duplicates.append(label)
             continue
-        own = tuple(p[:16] for p in reissue.parents)
-        lines = [r for r in rejections if r.parents == own and r.base == own[0]]
-        if all(any(a in r.carriers for r in lines) for a in merged):
+        own = frozenset(p[:16] for p in parents.get(block_hash, ()))
+        if any(r.parents == own and ancestor[:16] in r.carriers for r in rejections):
             after_rejection.append(label)
         else:
             unknown.append(label)
     return Reissues(
         total=len(slashing),
-        rejected=[block_hash[:10] for block_hash in slashing if block_hash[:16] in rejected],
+        rejected=[block_hash[:10] for block_hash, _ in slashing if block_hash[:16] in rejected],
         after_rejection=after_rejection,
         duplicates=duplicates,
         unknown=unknown,

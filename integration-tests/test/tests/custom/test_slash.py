@@ -21,7 +21,7 @@ import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Callable, Dict, FrozenSet, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 import pytest
 from f1r3fly import crypto, token_amount
@@ -60,12 +60,12 @@ from ...infra.polling import poll_until, wait_for_block_visible, wait_for_log_ma
 from ...infra.providers.docker import DockerProvider
 from ...infra.shard import Shard
 from ...infra.slashing import (
-    Reissue,
     assert_reissues_allowed,
     classify_reissues,
     epoch_boundaries,
     merge_rejections,
     moved_once,
+    pre_state_stake,
     zero_stake_members,
 )
 from ...infra.types import ValidatorIdentity
@@ -475,8 +475,9 @@ def _assert_slashed_once_everywhere(
     finalized stake and the committee then agree everywhere.
 
     Honest proposers that each see the evidence first slash in parallel
-    blocks, and the merge keeps one; no block may slash again on top of a
-    block that already did."""
+    blocks, and the merge keeps one. A block may slash again on top of a
+    block that already did only if the offender still has stake in the
+    block's pre-state."""
     blocks = poll_until(
         predicate=lambda: _finalized_slashes(client, ro, since).get(evidence),
         timeout=timeouts.finalization * 5,
@@ -487,6 +488,11 @@ def _assert_slashed_once_everywhere(
         assert_block_finalized_on_all_nodes(nodes, block_hash, timeout=timeouts.finalization * 5)
     _await_finalized_stake(ro, expected_stake, timeouts, f"after slashing {offender.name}")
     _assert_committee_agreed(nodes, _staked(expected_stake), timeouts)
+    pre_state_stakes: Dict[str, Union[int, str]] = {}
+    try:
+        _read_pre_state_stakes(client, ro, offender, evidence, since, pre_state_stakes)
+    except Exception as exc:
+        logging.warning("early reissue scan for %s failed: %s", offender.name, exc)
     settled = assert_chain_advances(
         nodes,
         ro.last_finalized_block().blockInfo.blockNumber + 10,
@@ -498,33 +504,27 @@ def _assert_slashed_once_everywhere(
         _assert_epoch_invariants(client, ro, nodes, offender, blocks, timeouts)
     except AssertionError as exc:
         failure = exc
-    on_top: List[str] = []
+    reissues: List[Tuple[str, Optional[str]]] = []
     scan_error: Optional[Exception] = None
     try:
-        slashing = _finalized_slashes(client, ro, since).get(evidence, [])
-        ancestry = {
-            block_hash: _slashing_ancestors(client, ro, block_hash, set(slashing) - {block_hash})
-            for block_hash in slashing
-        }
-        on_top = [
-            f"{h[:10]} on top of {sorted(a[:10] for a in ancestors)}"
-            for h, ancestors in ancestry.items()
-            if ancestors
-        ]
-        if on_top:
-            _REISSUES_SEEN.append(f"{offender.name} slashed again in {on_top}")
-        reissues = [
-            _reissue(client, ro, offender, block_hash, ancestors, set(slashing) - {block_hash})
-            for block_hash, ancestors in ancestry.items()
-            if ancestors
-        ]
+        reissues = _reissues(client, ro, evidence, since)
+        on_ancestor = [h[:10] for h, ancestor in reissues if ancestor is not None]
+        if on_ancestor:
+            _REISSUES_SEEN.append(f"{offender.name} slashed again in {on_ancestor}")
+        _record_pre_state_stakes(ro, offender, reissues, pre_state_stakes)
         rejections = {node.name: merge_rejections(node.iter_log_lines()) for node in nodes}
+        parents = {
+            block_hash: [p.hex() for p in _fetch(client, block_hash, ro).header.parentsHashList]
+            for block_hash, ancestor in reissues
+            if ancestor is not None
+        }
         classified = classify_reissues(
-            slashing, reissues, [r for rs in rejections.values() for r in rs]
+            reissues, parents, [r for rs in rejections.values() for r in rs]
         )
         report = (
-            f"reissue data for {offender.name}: {classified.summary()}; merge rejections "
-            f"per node {dict((name, len(cs)) for name, cs in rejections.items())}"
+            f"reissue data for {offender.name}: {classified.summary()}; offender stake in "
+            f"the pre-state {dict((h[:10], s) for h, s in pre_state_stakes.items())}; merge "
+            f"rejections per node {dict((name, len(cs)) for name, cs in rejections.items())}"
         )
     except Exception as exc:
         scan_error = exc
@@ -534,34 +534,52 @@ def _assert_slashed_once_everywhere(
         raise AssertionError(f"{failure}; {report}") from failure
     if scan_error is not None:
         raise scan_error
+    on_top = [f"{h[:10]} on top of {a[:10]}" for h, a in reissues if a is not None]
     assert_reissues_allowed(
-        classified,
+        pre_state_stakes,
         f"{offender.name} was slashed again ({', '.join(on_top)}), "
         f"finalized up to #{settled}; {report}",
     )
 
 
-def _reissue(
+def _read_pre_state_stakes(
     client: NodeClient,
     ro: Node,
-    offender: ValidatorIdentity,
-    block_hash: str,
-    ancestors: FrozenSet[str],
-    others: Set[str],
-) -> Reissue:
-    """The data that classifies the reissue in ``block_hash``: its parents in
-    block order, which slashing ancestors are in its main parent's lineage,
-    and the offender's stake in the main parent's post-state."""
-    parents = tuple(p.hex() for p in _fetch(client, block_hash, ro).header.parentsHashList)
-    main = parents[0]
-    in_base = _slashing_ancestors(client, ro, main, others) | ({main} & others)
-    return Reissue(
-        block_hash=block_hash,
-        parents=parents,
-        ancestors=ancestors,
-        in_base=frozenset(in_base),
-        base_stake=ro.pos.get_bonds(main).get(offender.public_hex, 0),
-    )
+    offender,
+    evidence: Evidence,
+    since: int,
+    stakes: Dict[str, Union[int, str]],
+) -> None:
+    """Record the offender's pre-state stake for each reissue finalized so
+    far. Block-store GC can delete the body of a block that is deeper than
+    about 35 blocks below the finalized floor, so the suite reads each
+    pre-state as soon as it finds the reissue."""
+    _record_pre_state_stakes(ro, offender, _reissues(client, ro, evidence, since), stakes)
+
+
+def _record_pre_state_stakes(
+    ro: Node,
+    offender,
+    reissues: Sequence[Tuple[str, Optional[str]]],
+    stakes: Dict[str, Union[int, str]],
+) -> None:
+    """Add the pre-state stake of each reissue in ``reissues`` that
+    ``stakes`` does not have yet."""
+    for block_hash, ancestor in reissues:
+        if ancestor is not None and block_hash not in stakes:
+            stakes[block_hash] = pre_state_stake(ro.pos.client, offender.public_hex, block_hash)
+
+
+def _reissues(
+    client: NodeClient, ro: Node, evidence: Evidence, since: int
+) -> List[Tuple[str, Optional[str]]]:
+    """Each finalized block that slashes ``evidence``, with the slashing
+    ancestor it has, if any."""
+    slashing = _finalized_slashes(client, ro, since).get(evidence, [])
+    return [
+        (block_hash, _slashing_ancestor(client, ro, block_hash, set(slashing) - {block_hash}))
+        for block_hash in slashing
+    ]
 
 
 def _main_chain(client: NodeClient, ro: Node, top: str, low: int) -> List[BlockMessage]:
@@ -668,28 +686,27 @@ def _assert_epoch_invariants(
     )
 
 
-def _slashing_ancestors(
+def _slashing_ancestor(
     client: NodeClient, ro: Node, block_hash: str, slashing: Set[str]
-) -> FrozenSet[str]:
-    """Every block of ``slashing`` among ``block_hash``'s ancestors, walking
-    no lower than the lowest of them."""
+) -> Optional[str]:
+    """A block of ``slashing`` among ``block_hash``'s ancestors, walking no
+    lower than the lowest of them."""
     if not slashing:
-        return frozenset()
+        return None
     floor = min(_fetch(client, other, ro).body.state.blockNumber for other in slashing)
-    found: Set[str] = set()
-    seen: Set[str] = set()
+    seen = set()
     frontier = [block_hash]
     while frontier:
         for parent in _fetch(client, frontier.pop(), ro).header.parentsHashList:
             parent_hash = parent.hex()
+            if parent_hash in slashing:
+                return parent_hash
             if parent_hash in seen:
                 continue
             seen.add(parent_hash)
-            if parent_hash in slashing:
-                found.add(parent_hash)
             if _fetch(client, parent_hash, ro).body.state.blockNumber > floor:
                 frontier.append(parent_hash)
-    return frozenset(found)
+    return None
 
 
 # ── Offences that are not equivocations ────────────────────────────────────
