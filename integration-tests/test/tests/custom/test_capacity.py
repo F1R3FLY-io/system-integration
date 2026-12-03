@@ -125,6 +125,7 @@ def test_capacity_ramp(request, provider, timeouts, remote_inventory, protocol_v
             settings.contracts,
             settings.payload_bytes,
             settings.mix,
+            protocol_version=protocol_version,
         )
         run = run_load(
             shard,

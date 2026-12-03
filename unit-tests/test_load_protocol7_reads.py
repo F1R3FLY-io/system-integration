@@ -173,3 +173,36 @@ def test_the_outcome_read_uses_the_sessions_protocol(monkeypatch):
     record = SimpleNamespace(deploy_id=_DEPLOY, index=5, kind="value")
     assert load_run._read_outcome(_Node(), _Observing(), record, "carrier", 7) == (None, 43)
     assert calls == [7, 7]
+
+
+class _Key:
+    def __init__(self, address):
+        self._address = address
+
+    def get_public_key(self):
+        return SimpleNamespace(get_vault_address=lambda: self._address)
+
+
+_KEYS = [_Key("1111sender"), _Key("1111recipient")]
+
+
+def test_a_protocol_1_transfer_calls_the_system_vault():
+    term, _ = workloads.TransferWorkload(_KEYS, 1).term(0, _KEYS[0])
+    assert "rho:vault:system" in term and "rho:rev:wallet" not in term
+    assert '"1111sender"' in term and '"1111recipient"' in term
+
+
+def test_a_protocol_7_transfer_calls_the_native_wallet_for_the_deployer():
+    term, _ = workloads.TransferWorkload(_KEYS, 7).term(0, _KEYS[0])
+    assert "rho:rev:wallet" in term and "rho:vault:system" not in term
+    assert 'w!("transfer", (*d, "1111recipient", 1), *resultCh)' in term
+    assert "1111sender" not in term
+
+
+@pytest.mark.parametrize(("version", "wallet"), [(1, False), (7, True)])
+def test_a_mix_gives_its_transfer_part_the_sessions_protocol(version, wallet):
+    mix = workloads.make_workload(
+        "mix", _KEYS, 1, 1, 1, "transfer:1,light:1", protocol_version=version
+    )
+    term, _ = mix.term(0, _KEYS[0]) if mix.kind(0) == "transfer" else mix.term(1, _KEYS[0])
+    assert ("rho:rev:wallet" in term) is wallet

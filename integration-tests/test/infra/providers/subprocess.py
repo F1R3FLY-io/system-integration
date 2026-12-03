@@ -1430,7 +1430,7 @@ class SubprocessProvider:
 
         # 2. Remove all session data dirs.
         try:
-            paths = ResourcePaths.resolve()
+            paths = ResourcePaths.locate()
             base = cls._data_dir_base(paths)
             if base.exists():
                 shutil.rmtree(base, ignore_errors=True)
@@ -1479,7 +1479,7 @@ class SubprocessProvider:
 
         # 2. Remove the session data dir only.
         try:
-            paths = ResourcePaths.resolve()
+            paths = ResourcePaths.locate()
             session_dir = cls._data_dir_base(paths) / session_id
             if session_dir.exists():
                 shutil.rmtree(session_dir, ignore_errors=True)
@@ -1498,7 +1498,7 @@ class SubprocessProvider:
         sibling worker) are left untouched.
         """
         try:
-            paths = ResourcePaths.resolve()
+            paths = ResourcePaths.locate()
         except FileNotFoundError:
             return
         base = cls._data_dir_base(paths)

@@ -248,6 +248,12 @@ class KindWorkload(Workload):
         return self._build(index), self._phlo_limit
 
 
+WALLET_TRANSFER_RHO_TPL = """new deployId(`rho:system:deployId`), w(`rho:rev:wallet`), d(`rho:system:deployerId`), resultCh in {
+  w!("transfer", (*d, "$to", $amount), *resultCh) |
+  for (@result <- resultCh) { deployId!(result) }
+}"""
+
+
 class TransferWorkload(Workload):
     """Vault-to-vault transfers of 1 token, each signed by its sending vault.
 
@@ -255,22 +261,34 @@ class TransferWorkload(Workload):
     signing key, and the recipient is the next sender's vault, which exists
     from genesis. Every sender therefore needs genesis funds for both the
     transfers and the phlo.
+
+    At protocol 1 a deploy calls the system vault contract (the SDK's
+    ``TRANSFER_RHO_TPL``). From protocol 7 the system vault contract has no
+    transfer path, so a deploy calls the native wallet ``rho:rev:wallet``
+    (``WALLET_TRANSFER_RHO_TPL``), which debits the deployer. Both send
+    ``(success, message)`` on the deploy-id channel.
     """
 
     name = "transfer"
 
-    def __init__(self, sender_keys: Sequence):
+    def __init__(self, sender_keys: Sequence, protocol_version: int = 1):
         if len(sender_keys) < 2:
             raise ValueError("transfers need at least two funded sender keys")
         self._addresses = [k.get_public_key().get_vault_address() for k in sender_keys]
         self._index_of = {addr: i for i, addr in enumerate(self._addresses)}
+        self._wallet = executes_later(protocol_version)
 
     def term(self, index: int, key) -> Tuple[str, int]:
         sender = key.get_public_key().get_vault_address()
         recipient = self._addresses[(self._index_of[sender] + 1) % len(self._addresses)]
-        term = render_contract_template(
-            TRANSFER_RHO_TPL, {"from": sender, "to": recipient, "amount": "1"}
-        )
+        if self._wallet:
+            term = render_contract_template(
+                WALLET_TRANSFER_RHO_TPL, {"to": recipient, "amount": "1"}
+            )
+        else:
+            term = render_contract_template(
+                TRANSFER_RHO_TPL, {"from": sender, "to": recipient, "amount": "1"}
+            )
         return term, TRANSFER_PHLO_LIMIT
 
     def observe(self, node, deploy_id: str, index: int, block_hash: str) -> Optional[str]:
@@ -528,16 +546,24 @@ def make_workload(
     contracts: int,
     payload_bytes: int,
     mix: str = "",
+    protocol_version: int = 1,
 ) -> Workload:
     if name == "mix":
         weights = parse_weights(mix, MIX_KINDS)
         parts = {
-            kind: make_workload(kind, sender_keys, cells, contracts, payload_bytes)
+            kind: make_workload(
+                kind,
+                sender_keys,
+                cells,
+                contracts,
+                payload_bytes,
+                protocol_version=protocol_version,
+            )
             for kind in weights
         }
         return MixWorkload(parts, weights)
     if name == "transfer":
-        return TransferWorkload(sender_keys)
+        return TransferWorkload(sender_keys, protocol_version)
     if name == "contention":
         return ContentionWorkload(cells)
     if name == "nonce":

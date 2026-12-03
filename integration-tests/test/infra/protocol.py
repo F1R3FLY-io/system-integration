@@ -78,13 +78,23 @@ def with_protocol_version(conf_text: str, version: int, source: str) -> str:
 
 
 def _resolved(conf_text: str, path: str, source: str):
-    """The value HOCON resolves at ``path`` in ``conf_text``, or ``_MISSING``."""
+    """The value HOCON gives ``path`` in ``conf_text``, or ``_MISSING``.
+
+    The node merges its built-in defaults before it resolves substitutions,
+    so a substitution elsewhere in the file can refer to a default that this
+    file does not have. The file is therefore read without resolving them.
+    A value at ``path`` that is itself a substitution is refused: only the
+    node can resolve it."""
     from pyhocon import ConfigFactory
+    from pyhocon.config_tree import ConfigSubstitution, ConfigValues
 
     try:
-        return ConfigFactory.parse_string(conf_text).get(path, _MISSING)
+        value = ConfigFactory.parse_string(conf_text, resolve=False).get(path, _MISSING)
     except Exception as error:
         raise ValueError(f"{source} is not valid HOCON: {error}") from None
+    if isinstance(value, (ConfigValues, ConfigSubstitution)):
+        raise ValueError(f"{source} sets {path} with a substitution; set a literal value")
+    return value
 
 
 def with_pending_protocol_opt_in(conf_text: str, source: str) -> str:

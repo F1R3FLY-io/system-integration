@@ -267,12 +267,21 @@ class ResourcePaths:
 
     @classmethod
     def resolve(cls, protocol_version: Optional[int] = None) -> "ResourcePaths":
-        """Build paths relative to the integration-tests directory.
+        """The paths a session's nodes run from (``locate``), with node
+        configs for ``protocol_version``.
 
         ``protocol_version`` selects the Casper protocol the session's nodes
         run. ``None``, or the version the base configs set, uses the base
         configs. Another version uses per-session copies of them with only
         ``protocol-version`` changed (``infra/protocol.py``)."""
+        return cls.locate().with_protocol_version(protocol_version)
+
+    @classmethod
+    def locate(cls) -> "ResourcePaths":
+        """Build paths relative to the integration-tests directory, and check
+        that each one exists. The node configs are not read, so cleanup that
+        needs only the directories does not depend on their protocol
+        settings."""
         # integration-tests/test/infra/config.py → integration-tests/
         integration_tests = os.path.dirname(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -304,7 +313,7 @@ class ResourcePaths:
             elif not os.path.isfile(path):
                 raise FileNotFoundError(f"Test resource file '{field.name}' not found at {path}")
 
-        return paths.with_protocol_version(protocol_version)
+        return paths
 
     def with_protocol_version(self, protocol_version: Optional[int]) -> "ResourcePaths":
         """These paths with node configs for ``protocol_version``."""

@@ -149,7 +149,9 @@ A protocol 7 soak uses two workloads:
 
 `test_capacity.py` carries `@pytest.mark.protocol_version(1, 7)`, so it runs at protocol 1 and at protocol 7. The capacity shard puts a deploy queue in front of each validator. Use a `deploy-queue` from the same build as the node (`F1R3FLY_DEPLOY_QUEUE_BINARY` for the subprocess provider). An older queue drops the node's protocol version from its status, and the startup check then fails.
 
-At protocol 7, the capacity run cannot complete its setup until a known node-side deploy status defect at protocol 7, tracked privately, is fixed. The setup waits for each deploy's status to become Finalized.
+At protocol 7, a capacity run needs a node and a `deploy-queue` from f1r3node-rust commit `c994e9609d` or later. An older protocol 7 build has a known node-side deploy status defect at protocol 7, tracked privately, and `getDataAtName` returns no data for its protocol 7 blocks, so the run's setup does not complete.
+
+At protocol 7, a block does not execute its own deploys: a later block applies them. The capacity run therefore reads each finalized deploy's result at the reading node's last finalized block, and reads it again until the result appears. It takes each deploy's cost and outcome from `GET /api/deploy/offered/{deploy_id}/receipt`. Transfers use the native wallet `rho:rev:wallet`, because the protocol 7 system vault contract has no transfer method.
 
 ---
 

@@ -352,3 +352,55 @@ def test_protocol_7_suite_lists_existing_test_roots():
     for root in suite:
         path = REPO_ROOT / root
         assert path.is_dir() and any(path.glob("test_*.py")), root
+
+
+_NODE_DEFAULT_SUBSTITUTION = "protocol-client {\n  network-id = ${protocol-server.network-id}\n}\n"
+
+
+@pytest.mark.parametrize("version", [1, 7])
+def test_a_substitution_from_the_node_defaults_does_not_stop_a_session_copy(version):
+    text = protocol.session_conf_text(_NODE_DEFAULT_SUBSTITUTION + _CONF, version, "rust.conf")
+    assert "${protocol-server.network-id}" in text
+    assert protocol.configured_protocol_version(text, "copy") == version
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "casper.genesis-block-data.allow-pending-protocol = ${allow}\n",
+        "casper.genesis-block-data.protocol-version = ${version}\n",
+    ],
+)
+def test_a_substitution_at_a_checked_setting_is_refused(setting):
+    with pytest.raises(ValueError, match="with a substitution"):
+        protocol.session_conf_text(_CONF + setting, 7, "rust.conf")
+
+
+def _refuse_protocol_settings(monkeypatch):
+    def refuse(self, protocol_version):
+        raise ValueError("the base configs set protocol 7 with allow-pending-protocol = false")
+
+    monkeypatch.setattr(ResourcePaths, "with_protocol_version", refuse)
+
+
+def test_locating_the_resources_does_not_check_the_protocol_settings(monkeypatch):
+    _refuse_protocol_settings(monkeypatch)
+    assert ResourcePaths.locate().rust_conf == str(REPO_ROOT / "conf" / "rust.conf")
+    with pytest.raises(ValueError, match="allow-pending-protocol = false"):
+        ResourcePaths.resolve(1)
+
+
+def test_session_cleanup_does_not_check_the_protocol_settings(monkeypatch, tmp_path):
+    subprocess_provider = importlib.import_module("test.infra.providers.subprocess")
+    located = dataclasses.replace(ResourcePaths.locate(), integration_tests=str(tmp_path))
+    session_dir = tmp_path / subprocess_provider._DATA_DIR_BASENAME / "cafe0001"
+    session_dir.mkdir(parents=True)
+    _refuse_protocol_settings(monkeypatch)
+    monkeypatch.setattr(ResourcePaths, "locate", classmethod(lambda cls: located))
+    monkeypatch.setattr(
+        subprocess_provider.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(stdout=""),
+    )
+    subprocess_provider.SubprocessProvider.cleanup_session("cafe0001")
+    assert not session_dir.exists()
