@@ -62,8 +62,8 @@ from ...infra.shard import Shard
 from ...infra.slashing import (
     classify_reissues,
     epoch_boundaries,
+    merge_rejections,
     moved_once,
-    rejected_slash_carriers,
     zero_stake_members,
 )
 from ...infra.types import ValidatorIdentity
@@ -503,8 +503,15 @@ def _assert_slashed_once_everywhere(
         on_ancestor = [h[:10] for h, ancestor in reissues if ancestor is not None]
         if on_ancestor:
             _REISSUES_SEEN.append(f"{offender.name} slashed again in {on_ancestor}")
-        rejections = {node.name: rejected_slash_carriers(node.iter_log_lines()) for node in nodes}
-        classified = classify_reissues(reissues, [c for cs in rejections.values() for c in cs])
+        rejections = {node.name: merge_rejections(node.iter_log_lines()) for node in nodes}
+        parents = {
+            block_hash: [p.hex() for p in _fetch(client, block_hash, ro).header.parentsHashList]
+            for block_hash, ancestor in reissues
+            if ancestor is not None
+        }
+        classified = classify_reissues(
+            reissues, parents, [r for rs in rejections.values() for r in rs]
+        )
         report = (
             f"reissue data for {offender.name}: {classified.summary()}; merge rejections "
             f"per node {dict((name, len(cs)) for name, cs in rejections.items())}"
