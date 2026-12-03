@@ -2,7 +2,7 @@
 
 ## Purpose
 
-How a live shard judges and punishes misbehaving validators. Each test runs a shard as production does: heartbeat on, the shard's fault-tolerance threshold and epoch, four validators of stake 100/200/300/400 and a read-only observer. Misbehaviour is injected over the P2P transport with `infra/p2p_client.NodeClient`, as blocks signed with a validator's key and built from blocks that validator really produced.
+How a live shard judges and punishes misbehaving validators. Each test runs a shard as production does: heartbeat on, the shard's fault-tolerance threshold, an epoch of 10 blocks (`--epoch-length 10`, also on the joiner), four validators of stake 100/200/300/400 and a read-only observer. Misbehaviour is injected over the P2P transport with `infra/p2p_client.NodeClient`, as blocks signed with a validator's key and built from blocks that validator really produced.
 
 Only equivocation is slashable: two blocks one key signed at one sequence number, in any order and however late the second arrives. Every other offence is judged against the receiving node's own state, so the node rejects the block and its sender keeps its stake. A slash carries both blocks' signed commitments, so every node checks the evidence the same way, whatever it holds.
 
@@ -65,6 +65,16 @@ v2 stays silent for 40 blocks while the others propose, then returns. Nobody is 
 - **Finalized slash:** slashes are read from blocks every node has finalized (`slash_evidence`), keyed by the hashes of the two blocks their evidence names, which pyf1r3fly recomputes from the commitments. A block that slashes the same pair of blocks twice fails the test, as does a slash on top of a block that already slashed that pair.
 - **Stake:** read from the finalized state (`readonly.pos.get_bonds()`). A block's `bonds` field is the committee at its finalized floor and does not show its own slash.
 - **Committee:** the bonds field of a block every node has finalized, identical on every node.
+- **Epoch boundaries:** after each slash, the chain runs to the second epoch boundary above the lowest slashing block. The epoch length comes from the node (`GET /api/epoch`). The suite also waits until the observer finalizes that boundary, so the checked heights always include it. Then:
+  - no finalized block on a running node lists a validator with stake 0 in its bonds field (`infra/slashing.zero_stake_members`). This fails on a node build without f1r3node-rust PR #1250. Each node must check every block that the observer finalized from the slash height to its LFB. The check compares block hashes, because one height can hold more than one finalized block. A missing block is a failure, so a node cannot pass with blocks it did not check;
+  - on the finalized chain, read down the main parents, the offender's stake drops from its bond to 0 in one block, and the coop vault balance rises by the bond in that block. Nothing else changes either value (`infra/slashing.moved_once`);
+  - the suite logs the reissue data for the evidence (`infra/slashing.classify_reissues`): the number of finalized slash deploys, how many a DAG merge rejected, and how many have a slashing ancestor. The node logs `DagMerger rejected <N> slashes: <h8>, ...`. A node build with f1r3node-rust PR #1250 also logs the parents of the merge: `DagMerger rejected <N> slashes (parents [<p8>, ...], base <b8>): <h8>, ...`. A slash deploy's id starts with the hash of the block that carries it, so each `<h8>` is that block's hash prefix (`infra/slashing.merge_rejections`). A block's pre-state is the merge of its parents. A slash on a slashing ancestor counts as:
+    - "after a merge rejection" when a line with the block's parent set rejects the ancestor's slash. This is the designed reissue;
+    - "after the slash took effect" when no node rejected the ancestor's slash, or when the block has more than one parent and the line for its parent set does not reject that slash. The pre-state had the slash, so the proposer slashed again;
+    - "unknown" in the other cases: the log has no parent sets, or the block has one parent and took that parent's state without a merge.
+
+    The data also gives the number of merge rejections on each node. A failure message carries the same data. If the reissue scan itself fails, the invariant failure stays the reported failure. The ancestry assertion stays;
+  - when the chain scan finds a slash on a slashing ancestor, the suite asks at once to keep the shard's data, before it reads the logs. At teardown the subprocess provider moves each data directory next to the archived logs (`<archive>/shard<N>/<node>-data`) and logs the path. If one move fails, the provider logs the failure, leaves that directory in place, and continues with the other nodes.
 - **Hash:** every fetched block must hash with pyf1r3fly's `gen_block_hash_from_block` to its own `blockHash`.
 - **Forensics:** a failure carries every node's LFB, whether the chain is advancing, and the forbidden log patterns each node hit.
 
