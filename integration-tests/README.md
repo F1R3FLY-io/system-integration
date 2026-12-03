@@ -106,7 +106,7 @@ Each worker gets a non-overlapping host port range automatically. No coordinatio
 | `--monitor` | Sample Docker resource usage (peak memory, CPU) across all framework containers. Report embedded in `report.json`. (Docker provider only.) |
 | `--timeout-scale <f>` | Multiplier for every derived timeout. Use `1.5`–`2.0` on slow CI runners. |
 | `--readonly-history-blocks <n>` | Blocks of history built before the observer attaches in the readonly catch-up regression (default 40). Raise it to make catch-up deeper; each block costs one propose round trip. |
-| `--protocol-version <n>` | Casper protocol version the session's nodes run (default: `$F1R3FLY_PROTOCOL_VERSION`, else the version `conf/rust.conf` sets, which is 1). Another version runs the nodes from per-session copies of `conf/rust.conf` and `conf/standalone-dev.conf` with only `protocol-version` changed. Every node must report the version when it starts, or the test fails. Tests written for another protocol are deselected, not skipped; see [Protocol 7 suite](#protocol-7-suite). |
+| `--protocol-version <n>` | Casper protocol version the session's nodes run (default: `$F1R3FLY_PROTOCOL_VERSION`, else the version `conf/rust.conf` sets, which is 1). Another version runs the nodes from per-session copies of `conf/rust.conf` and `conf/standalone-dev.conf` with `protocol-version` changed. A protocol 7 copy also sets `allow-pending-protocol = true`; see [Protocol 7 suite](#protocol-7-suite). Every node must report the version when it starts, or the test fails. Tests written for another protocol are deselected, not skipped; see [Protocol 7 suite](#protocol-7-suite). |
 
 ---
 
@@ -120,7 +120,38 @@ F1R3FLY_NODE_BINARY=/path/to/protocol-7/node \
   --protocol-version 7 --provider=subprocess
 ```
 
+### Activation states
+
+The node's protocol 7 activation row (`PROTOCOL_V7_ACTIVATION` in f1r3node-rust) has three states:
+
+| State | Default genesis protocol | Protocol 7 genesis | Startup warning |
+|-------|--------------------------|--------------------|-----------------|
+| Pending | 1 | Needs `casper.genesis-block-data.allow-pending-protocol = true` | "awaits FIP approval" |
+| Testing | 7 | No opt-in needed | "awaits FIP approval" |
+| Approved | 7 | No opt-in needed | None |
+
+The node checks the opt-in only on a node that creates or approves a genesis (ceremony master or genesis validator). Without it, a Pending build refuses to start a protocol 7 genesis. ca-canary builds use Testing.
+
+With `--protocol-version 7`, each per-session config copy sets `protocol-version = 7` and `allow-pending-protocol = true` inside `genesis-block-data`, so the suite runs against Pending, Testing and Approved builds. A node that does not know the key ignores it. The harness reads the copy as HOCON and requires `casper.genesis-block-data.protocol-version = 7` and `casper.genesis-block-data.allow-pending-protocol = true`. A config that sets the key at that path to another value stops the session with an error. A base config already at protocol 7 without the key also gets a copy. The committed configs stay at protocol 1 and do not set the key.
+
+At the end of a protocol 7 session, the summary shows which nodes logged the "awaits FIP approval" warning, which nodes did not, and which node logs the harness could not read. A missing warning does not fail a test: an Approved build, an older build, or a plain joiner logs no warning. Under xdist, the workers start the nodes and the controller prints the summary, so the summary is empty.
+
 The copies live in a temporary `f1r3fly-protocol-<N>-*` directory, removed when the session exits. A node that reports another version fails at startup with a message that names it, so a wrong build never passes. A shard adopted with `--skip-setup` is checked the same way. CI runs it with the manual `Protocol 7 suite` workflow (`.github/workflows/protocol-7.yml`), given a protocol 7 image.
+
+### Protocol 7 soak workloads
+
+A protocol 7 soak uses two workloads:
+
+| Workload | File | Run with |
+|----------|------|----------|
+| Preflight | `integration-tests/test/protocol-7-suite.txt` | `--protocol-version 7` |
+| Capacity escalation | `integration-tests/test/tests/custom/test_capacity.py` | `--protocol-version 7` and the same `CAPACITY_*` settings as at protocol 1 |
+
+`test_capacity.py` carries `@pytest.mark.protocol_version(1, 7)`, so it runs at protocol 1 and at protocol 7. The capacity shard puts a deploy queue in front of each validator. Use a `deploy-queue` from the same build as the node (`F1R3FLY_DEPLOY_QUEUE_BINARY` for the subprocess provider). An older queue drops the node's protocol version from its status, and the startup check then fails.
+
+At protocol 7, a capacity run needs a node and a `deploy-queue` from f1r3node-rust commit `c994e9609d` or later. An older protocol 7 build has a known node-side deploy status defect at protocol 7, tracked privately, and `getDataAtName` returns no data for its protocol 7 blocks, so the run's setup does not complete.
+
+At protocol 7, a block does not execute its own deploys: a later block applies them. The capacity run therefore reads each finalized deploy's result at the reading node's last finalized block, and reads it again until the result appears. It takes each deploy's cost and outcome from `GET /api/deploy/offered/{deploy_id}/receipt`. Transfers use the native wallet `rho:rev:wallet`, because the protocol 7 system vault contract has no transfer method.
 
 ---
 

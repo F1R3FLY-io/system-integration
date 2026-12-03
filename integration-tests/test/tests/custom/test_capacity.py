@@ -65,6 +65,7 @@ pytestmark = [
     pytest.mark.xdist_group("custom"),
     pytest.mark.remote_shard,
     pytest.mark.opt_in("CAPACITY_WORKLOAD"),
+    pytest.mark.protocol_version(1, 7),
 ]
 
 
@@ -105,7 +106,7 @@ class Settings:
         )
 
 
-def test_capacity_ramp(request, provider, timeouts, remote_inventory) -> None:
+def test_capacity_ramp(request, provider, timeouts, remote_inventory, protocol_version) -> None:
     settings = Settings.from_env()
     if remote_inventory is not None:
         senders = remote_inventory.deploy_keys()
@@ -124,6 +125,7 @@ def test_capacity_ramp(request, provider, timeouts, remote_inventory) -> None:
             settings.contracts,
             settings.payload_bytes,
             settings.mix,
+            protocol_version=protocol_version,
         )
         run = run_load(
             shard,
@@ -136,6 +138,7 @@ def test_capacity_ramp(request, provider, timeouts, remote_inventory) -> None:
             spread=settings.spread,
             out=settings.out,
             wait_for_baseline=not settings.skip_baseline,
+            protocol_version=protocol_version,
         )
         summary = run.summary
         logging.info(format_table(run.rows, summary))

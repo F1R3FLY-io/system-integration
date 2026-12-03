@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from typing import Dict, Generator, List, Optional, Tuple
 
 from .node import Node
-from .protocol import assert_protocol_version
+from .protocol import assert_protocol_version, record_activation_warnings
 from .types import NodeRole, ValidatorIdentity
 
 logger = logging.getLogger(__name__)
@@ -102,6 +102,7 @@ class Shard:
         """
         if protocol_version is not None:
             assert_protocol_version(handles, protocol_version)
+            record_activation_warnings(handles, protocol_version)
         return cls(
             provider=provider,
             handles=handles,
