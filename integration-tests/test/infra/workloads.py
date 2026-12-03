@@ -120,6 +120,20 @@ def receipt_cost(
         time.sleep(interval)
 
 
+def receipt_outcome(node, deploy_id: str) -> str:
+    """Why a deploy ended as it did, from ``node``'s receipt for it: the
+    receipt's outcome when the deploy executed (``Conflicted``,
+    ``UserFailure`` and so on), else the receipt status (``notRetained``,
+    for one). For a report only: a read that fails gives its error."""
+    try:
+        answer = node.api_get(f"/deploy/offered/{deploy_id}/receipt", timeout=30)
+    except Exception as exc:
+        return f"unreadable: {exc}"
+    if answer.get("status") == "executed":
+        return str((answer.get("receipt") or {}).get("outcome", "executed"))
+    return str(answer.get("status"))
+
+
 def deploy_cost(node, deploy_id: str, block_hash: str, protocol_version: int) -> Optional[int]:
     """The cost of a finalized deploy: from its block (``executed_cost``),
     or from its receipt (``receipt_cost``) at a protocol whose blocks execute

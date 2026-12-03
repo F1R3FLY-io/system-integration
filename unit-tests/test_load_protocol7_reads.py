@@ -206,3 +206,48 @@ def test_a_mix_gives_its_transfer_part_the_sessions_protocol(version, wallet):
     )
     term, _ = mix.term(0, _KEYS[0]) if mix.kind(0) == "transfer" else mix.term(1, _KEYS[0])
     assert ("rho:rev:wallet" in term) is wallet
+
+
+class _ReceiptNode:
+    def __init__(self, answers):
+        self.answers = answers
+        self.read = []
+
+    def api_get(self, path, timeout=60):
+        deploy_id = path.split("/")[3]
+        self.read.append(deploy_id)
+        answer = self.answers[deploy_id]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def test_a_failed_deploy_gets_its_receipt_outcome_at_protocol_7():
+    node = _ReceiptNode(
+        {
+            "a": _executed("Conflicted"),
+            "b": {"status": "notRetained"},
+            "c": RuntimeError("connection refused"),
+        }
+    )
+    rows = [
+        {"deploy_id": "a", "terminal": "FAILED"},
+        {"deploy_id": "b", "terminal": "FAILED"},
+        {"deploy_id": "c", "terminal": "FAILED"},
+        {"deploy_id": "d", "terminal": None},
+    ]
+    out = load_run.with_failed_receipts(rows, node, 7)
+    assert [r.get("receipt_outcome") for r in out] == [
+        "Conflicted",
+        "notRetained",
+        "unreadable: connection refused",
+        None,
+    ]
+    assert node.read == ["a", "b", "c"]
+
+
+def test_no_receipt_is_read_at_protocol_1():
+    node = _ReceiptNode({})
+    rows = [{"deploy_id": "a", "terminal": "FAILED"}]
+    assert load_run.with_failed_receipts(rows, node, 1) == rows
+    assert node.read == []

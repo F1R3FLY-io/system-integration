@@ -15,6 +15,7 @@ spread, tip-minus-LFB, block-ingest backlog) are reported as pressure.
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import json
 import logging
@@ -40,7 +41,14 @@ from .metrics import (
     scrape_gauges,
 )
 from .polling import wait_for_lfb_converged
-from .workloads import SetupContext, Workload, deploy_cost, observe_executed
+from .workloads import (
+    SetupContext,
+    Workload,
+    deploy_cost,
+    executes_later,
+    observe_executed,
+    receipt_outcome,
+)
 
 # Rise per minute, from a step's first half to its second, beyond which a depth
 # is still growing.
@@ -471,6 +479,20 @@ def _read_outcome(node, workload: Workload, record, block_hash: str, protocol_ve
     return (None if problem is None else f"{record.kind} {record.deploy_id[:16]}: {problem}"), cost
 
 
+def with_failed_receipts(deploy_rows: List[dict], node, protocol_version: int) -> List[dict]:
+    """``deploy_rows`` with ``receipt_outcome`` added to each Failed deploy:
+    why it failed, from ``node``'s receipt. Only at a protocol whose blocks
+    execute their deploys later; before that, the deploy's block shows it."""
+    if not executes_later(protocol_version):
+        return deploy_rows
+    return [
+        {**row, "receipt_outcome": receipt_outcome(node, row["deploy_id"])}
+        if row.get("terminal") == "FAILED"
+        else row
+        for row in deploy_rows
+    ]
+
+
 def _converge(nodes: Sequence, timeout: float) -> Tuple[Optional[dict], Optional[str]]:
     """Every node's LFB once all are within 5 of each other, or why they were
     not within ``timeout``."""
@@ -739,10 +761,16 @@ def run_load(
         row["failures"] = row["failures"] + settlement_failures(settled_row)
         row["ok"] = not row["failures"]
         _write(out, {"stage": "final", **row})
+    deploy_rows = with_failed_receipts(tracker.deploy_rows(), readonly, protocol_version)
+    failed_outcomes = dict(
+        collections.Counter(d["receipt_outcome"] for d in deploy_rows if "receipt_outcome" in d)
+    )
+    if failed_outcomes:
+        logging.info("  failed deploys by receipt outcome: %s", failed_outcomes)
     deploys_out = out.removesuffix(".jsonl") + "-deploys.jsonl" if out is not None else None
     if deploys_out is not None:
         with open(deploys_out, "w") as deploys:
-            for deploy in tracker.deploy_rows():
+            for deploy in deploy_rows:
                 deploys.write(json.dumps(deploy) + "\n")
 
     def total(key: str) -> int:
@@ -783,6 +811,7 @@ def run_load(
         "converged_lfbs": converged,
         "convergence_failure": convergence_failure,
         "deploy_cost": cost,
+        "failed_outcomes": failed_outcomes,
         "state_problems": problems,
         "sampler_read_failures": sampler.read_failures,
         "deploys_out": deploys_out,
