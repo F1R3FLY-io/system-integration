@@ -1,12 +1,18 @@
-"""Slashing invariants that the slashing suite checks at each epoch boundary.
+"""Slashing invariants and reissue data that the slashing suite reads at each
+epoch boundary.
 
-The functions here take values that the suite reads from the nodes and
-return a failure description, or ``None`` when the invariant holds.
+The functions here take values that the suite reads from the nodes. The
+invariant checks return a failure description, or ``None`` when the
+invariant holds.
 """
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Sequence, Tuple
+import re
+from dataclasses import dataclass
+from typing import Collection, Dict, Iterable, List, Optional, Sequence, Tuple
+
+_MERGE_REJECTION = re.compile(r"DagMerger rejected (\d+) slashes: ([0-9a-f]+(?:, [0-9a-f]+)*)")
 
 
 def epoch_boundaries(low: int, high: int, epoch_length: int) -> List[int]:
@@ -50,3 +56,68 @@ def moved_once(series: Sequence[Tuple[int, int, int]], bond: int) -> Optional[st
     if len(moves) != 1:
         return f"the bond moved {len(moves)} times, at {moves}"
     return None
+
+
+def rejected_slash_carriers(lines: Iterable[str]) -> List[str]:
+    """The slashes that a node's DAG merges rejected, from its log.
+
+    The node logs ``DagMerger rejected <N> slashes: <sig8>, ...``. A slash
+    deploy's id is the hash of the block that carries it and a slash marker,
+    so each ``<sig8>`` is the first 16 hex characters of that block's hash.
+    """
+    carriers: List[str] = []
+    for line in lines:
+        match = _MERGE_REJECTION.search(line)
+        if match is None:
+            continue
+        prefixes = match.group(2).split(", ")
+        assert len(prefixes) == int(match.group(1)), f"malformed merge rejection: {line}"
+        carriers.extend(prefixes)
+    return carriers
+
+
+@dataclass(frozen=True)
+class Reissues:
+    """The finalized slash deploys for one evidence, by what came before them."""
+
+    total: int
+    rejected: List[str]
+    after_rejection: List[str]
+    duplicates: List[str]
+
+    @property
+    def on_ancestor(self) -> int:
+        return len(self.after_rejection) + len(self.duplicates)
+
+    def summary(self) -> str:
+        return (
+            f"{self.total} finalized slash deploy(s), {len(self.rejected)} rejected by a merge, "
+            f"{self.on_ancestor} on a slashing ancestor ({len(self.after_rejection)} after "
+            f"a merge rejection {self.after_rejection}, {len(self.duplicates)} after the "
+            f"slash took effect {self.duplicates})"
+        )
+
+
+def classify_reissues(
+    slashing: Sequence[Tuple[str, Optional[str]]], rejected_carriers: Collection[str]
+) -> Reissues:
+    """Classify each finalized slashing block, given as ``(block hash, its
+    slashing ancestor or None)``, against the merge rejections.
+
+    A block on a slashing ancestor whose slash a merge rejected reissues that
+    slash. A block on a slashing ancestor whose slash took effect is a
+    duplicate.
+    """
+    rejected = {prefix[:16] for prefix in rejected_carriers}
+    after_rejection, duplicates = [], []
+    for block_hash, ancestor in slashing:
+        if ancestor is None:
+            continue
+        target = after_rejection if ancestor[:16] in rejected else duplicates
+        target.append(block_hash[:10])
+    return Reissues(
+        total=len(slashing),
+        rejected=[block_hash[:10] for block_hash, _ in slashing if block_hash[:16] in rejected],
+        after_rejection=after_rejection,
+        duplicates=duplicates,
+    )

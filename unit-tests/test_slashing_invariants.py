@@ -8,7 +8,13 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "integration-tests"))
 
-from test.infra.slashing import epoch_boundaries, moved_once, zero_stake_members  # noqa: E402
+from test.infra.slashing import (  # noqa: E402
+    classify_reissues,
+    epoch_boundaries,
+    moved_once,
+    rejected_slash_carriers,
+    zero_stake_members,
+)
 
 BOND = 100
 
@@ -84,3 +90,58 @@ def test_one_block_is_not_enough():
 
 def test_no_bond_fails():
     assert "no stake" in failure([(10, 0, 0), (11, 0, 0)], 0)
+
+
+A = "aa" * 32
+B = "bb" * 32
+C = "cc" * 32
+D = "dd" * 32
+
+
+def test_merge_rejections_are_read_from_the_log():
+    lines = [
+        "INFO casper: DagMerger rejected 2 slashes: aaaaaaaaaaaaaaaa, bbbbbbbbbbbbbbbb",
+        "2026-12-02T23:00:01Z DEBUG casper: DagMerger.merge: base=00, rejected_slash=0",
+        "2026-12-02T23:00:02Z INFO casper: DagMerger rejected 1 slashes: cccccccccccccccc",
+    ]
+    assert rejected_slash_carriers(lines) == [
+        "aaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbb",
+        "cccccccccccccccc",
+    ]
+
+
+def test_a_log_without_merge_rejections_has_none():
+    assert rejected_slash_carriers(["INFO casper: block added", ""]) == []
+
+
+def test_a_count_that_does_not_match_the_list_fails():
+    with pytest.raises(AssertionError):
+        rejected_slash_carriers(["DagMerger rejected 3 slashes: aaaaaaaaaaaaaaaa"])
+
+
+def test_slashes_without_a_slashing_ancestor_are_not_reissues():
+    result = classify_reissues([(A, None), (B, None)], [])
+    assert (result.total, result.on_ancestor, result.rejected) == (2, 0, [])
+
+
+def test_a_slash_on_a_rejected_ancestor_is_a_reissue_after_a_merge_rejection():
+    result = classify_reissues([(A, None), (B, A)], [A[:16]])
+    assert result.rejected == [A[:10]]
+    assert result.after_rejection == [B[:10]]
+    assert result.duplicates == []
+    assert result.on_ancestor == 1
+
+
+def test_a_slash_on_an_ancestor_that_took_effect_is_a_duplicate():
+    result = classify_reissues([(A, None), (C, A), (D, B)], [B[:16]])
+    assert result.after_rejection == [D[:10]]
+    assert result.duplicates == [C[:10]]
+    assert result.on_ancestor == 2
+
+
+def test_the_summary_names_each_class():
+    summary = classify_reissues([(A, None), (B, A)], [A[:16]]).summary()
+    assert "1 rejected by a merge" in summary
+    assert "1 on a slashing ancestor" in summary
+    assert B[:10] in summary

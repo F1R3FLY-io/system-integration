@@ -59,7 +59,13 @@ from ...infra.p2p_client import (
 from ...infra.polling import poll_until, wait_for_block_visible, wait_for_log_match
 from ...infra.providers.docker import DockerProvider
 from ...infra.shard import Shard
-from ...infra.slashing import epoch_boundaries, moved_once, zero_stake_members
+from ...infra.slashing import (
+    classify_reissues,
+    epoch_boundaries,
+    moved_once,
+    rejected_slash_carriers,
+    zero_stake_members,
+)
 from ...infra.types import ValidatorIdentity
 
 pytestmark = pytest.mark.xdist_group("custom")
@@ -75,6 +81,8 @@ _EXTRA_WALLETS = [
 _HELLO = "new x in { x!(1) }"
 
 _EPOCH_LENGTH = {"--epoch-length": "10"}
+
+_REISSUES_SEEN: List[str] = []
 
 Evidence = Tuple[bytes, bytes]
 
@@ -119,6 +127,10 @@ def _live_shard(
                     forensics = f"(forensics unavailable: {type(probe_exc).__name__}: {probe_exc})"
                 raise AssertionError(f"{exc}\n{forensics}") from exc
     finally:
+        keep_data = getattr(provider, "keep_data_of_next_shard", None)
+        if _REISSUES_SEEN and keep_data is not None:
+            keep_data(f"{label}: " + "; ".join(_REISSUES_SEEN))
+        _REISSUES_SEEN.clear()
         shard.destroy()
 
 
@@ -484,15 +496,26 @@ def _assert_slashed_once_everywhere(
         _assert_epoch_invariants(client, ro, nodes, offender, blocks, timeouts)
     except AssertionError as exc:
         failure = exc
-    reissues = _reissues(client, ro, evidence, since)
-    on_ancestor = [block_hash for block_hash, ancestor in reissues if ancestor is not None]
-    report = (
-        f"reissue data for {offender.name}: {len(reissues)} finalized slash deploy(s), "
-        f"{len(on_ancestor)} on a slashing ancestor"
-    )
+    reissues: List[Tuple[str, Optional[str]]] = []
+    scan_error: Optional[Exception] = None
+    try:
+        reissues = _reissues(client, ro, evidence, since)
+        rejections = {node.name: rejected_slash_carriers(node.iter_log_lines()) for node in nodes}
+        classified = classify_reissues(reissues, [c for cs in rejections.values() for c in cs])
+        report = (
+            f"reissue data for {offender.name}: {classified.summary()}; merge rejections "
+            f"per node {dict((name, len(cs)) for name, cs in rejections.items())}"
+        )
+        if classified.on_ancestor:
+            _REISSUES_SEEN.append(report)
+    except Exception as exc:
+        scan_error = exc
+        report = f"reissue data for {offender.name} unavailable: {type(exc).__name__}: {exc}"
     logging.info(report)
     if failure is not None:
         raise AssertionError(f"{failure}; {report}") from failure
+    if scan_error is not None:
+        raise scan_error
     for block_hash, repeated in reissues:
         assert repeated is None, (
             f"{offender.name} was slashed again in {block_hash[:10]} on top of "
@@ -545,24 +568,42 @@ def _assert_epoch_invariants(
         timeouts.blocks(3 * epoch_length),
         label=f"to the epoch boundary #{target} after slashing {offender.name}",
     )
+    poll_until(
+        predicate=lambda: ro.last_finalized_block().blockInfo.blockNumber >= target or None,
+        timeout=timeouts.blocks(3 * epoch_length),
+        interval=timeouts.poll_interval,
+        description=f"the observer finalized to the epoch boundary #{target}",
+    )
     top = ro.last_finalized_block().blockInfo
     assert_block_finalized_on_all_nodes(nodes, top.blockHash, timeout=timeouts.finalization * 5)
     boundaries = epoch_boundaries(slashed_at, top.blockNumber, epoch_length)
+    assert target in boundaries, (
+        f"boundaries {boundaries} above #{slashed_at} up to #{top.blockNumber} miss #{target}"
+    )
 
-    listed = []
+    listed, unchecked = [], []
     for node in nodes:
+        checked: Set[int] = set()
         for low in range(slashed_at, top.blockNumber + 1, _HEIGHT_PAGE):
             high = min(low + _HEIGHT_PAGE - 1, top.blockNumber)
             for info in node.get_blocks_by_heights(low, high):
                 if not node.is_finalized(info.blockHash):
                     continue
+                checked.add(info.blockNumber)
                 bonds = node.get_block(info.blockHash).blockInfo.bonds
                 zero = zero_stake_members({b.validator: token_amount.parse(b.stake) for b in bonds})
                 if zero:
                     listed.append(f"{node.name} #{info.blockNumber} {info.blockHash[:10]}: {zero}")
+        missing = set(range(slashed_at, top.blockNumber + 1)) - checked
+        if missing:
+            unchecked.append(f"{node.name}: {sorted(missing)}")
     assert not listed, (
         f"finalized blocks list validators without stake after slashing {offender.name} "
         f"(epoch length {epoch_length}, boundaries {boundaries}): {listed}"
+    )
+    assert not unchecked, (
+        f"the committee scan after slashing {offender.name} found no finalized block "
+        f"at these heights: {unchecked}"
     )
 
     coop = par_as_string(ro.pos.get_coop_vault()[1])

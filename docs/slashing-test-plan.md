@@ -166,14 +166,15 @@ The node now slashes only equivocation: every other offence is judged against th
 
 ### Invariants at each epoch boundary (f1r3node-rust issue #1248)
 
-The shard closes an epoch every 10 blocks. After each slash, the chain runs to the second epoch boundary above the lowest slashing block. Then the suite checks three invariants:
+The shard closes an epoch every 10 blocks. After each slash, the chain runs to the second epoch boundary above the lowest slashing block, and the observer finalizes that boundary. Then the suite checks three invariants:
 
-1. **Committee.** No finalized block on a running node lists a validator with stake 0 in its bonds field. A node build without f1r3node-rust PR #1250 fails this check, because the PoS contract then puts slashed validators back in the active set at each boundary.
+1. **Committee.** No finalized block on a running node lists a validator with stake 0 in its bonds field. A node build without f1r3node-rust PR #1250 fails this check, because the PoS contract then puts slashed validators back in the active set at each boundary. Each node must have a finalized block at every height that the check reads.
 2. **Slash once.** On the finalized chain, the offender's stake drops from its bond to 0 in one block, and the coop vault rises by the bond in that block. Nothing else changes either value. A slash that a later block issues again must move nothing.
-3. **Reissue count.** For each evidence, the suite logs the number of finalized slash deploys and how many of them have a slashing ancestor. This is data, not a failure condition. The ancestry assertion stays until the reissue case has a recorded classification.
+3. **Reissue count.** For each evidence, the suite logs the number of finalized slash deploys, how many a DAG merge rejected, and how many have a slashing ancestor. It divides the last group into slashes after a merge rejection (a node logged `DagMerger rejected` for the ancestor's slash) and slashes after the slash took effect. This is data, not a failure condition. The ancestry assertion stays until the reissue case has a recorded classification. When a reissue occurs, the subprocess provider keeps the shard's data directories for the node team.
 
 - `integration-tests/test/tests/custom/test_slash.py` — the four test functions
-- `integration-tests/test/infra/slashing.py` — the epoch-boundary invariants
+- `integration-tests/test/infra/slashing.py` — the epoch-boundary invariants and the reissue classification
+- `SubprocessProvider.keep_data_of_next_shard` — keeps the data directories of a shard with a reissue
 - `integration-tests/test/infra/p2p_client.py` — `NodeClient`, `p2p_protocol_client`, `generate_block_hash`, `slash_evidence`
 - `Node.p2p_address()` / `.tls_certificate()` / `.p2p_reply_host` — implemented by each provider
 - `integration-tests/test/infra/polling.py` — `wait_for_log_match`

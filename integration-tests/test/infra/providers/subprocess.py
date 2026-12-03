@@ -437,6 +437,7 @@ class SubprocessProvider:
         # Set when destroy_shard preserves a shard for --keep-on-failure, so the
         # session-end cleanup_all() leaves the preserved shard alone too.
         self._preserved_on_failure = False
+        self._keep_data_reason: Optional[str] = None
         self._timeouts = timeouts
         self._paths = paths or ResourcePaths.resolve()
 
@@ -891,7 +892,17 @@ class SubprocessProvider:
         )
         return target_dir
 
+    def keep_data_of_next_shard(self, reason: str) -> None:
+        """Keep the data directories of the next shard that is destroyed.
+
+        The nodes stop as usual. Each data directory moves to
+        ``<shard archive>/<node>-data`` next to the archived logs, and the
+        reason is logged with that path.
+        """
+        self._keep_data_reason = reason
+
     def destroy_shard(self, handles: Sequence[SubprocessNodeHandle]) -> None:
+        keep, self._keep_data_reason = self._keep_data_reason, None
         # Snapshot logs into the retired bucket before the handles are
         # removed; the autouse forbidden-pattern scanner reads from this
         # bucket plus `active_handles`, and the test's own `finally:
@@ -930,11 +941,17 @@ class SubprocessProvider:
         for h in handles:
             try:
                 self._retire_deploy_queue(h, archive_dir)
-                h.remove()
+                if keep is None:
+                    h.remove()
+                else:
+                    h.stop()
+                    shutil.move(str(h.data_dir), str(archive_dir / f"{h.name}-data"))
             finally:
                 if h in self._active_handles:
                     self._active_handles.remove(h)
                 self._ports.release(h.ports)
+        if keep is not None:
+            logger.warning("Subprocess shard data kept (%s): %s/<node>-data", keep, archive_dir)
 
     # ── Standalone ──────────────────────────────────────────────────
 
