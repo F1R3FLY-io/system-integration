@@ -65,6 +65,7 @@ pytestmark = [
     pytest.mark.xdist_group("custom"),
     pytest.mark.remote_shard,
     pytest.mark.opt_in("CAPACITY_WORKLOAD"),
+    pytest.mark.protocol_version(1, 7),
 ]
 
 

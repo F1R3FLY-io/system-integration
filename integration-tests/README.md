@@ -138,6 +138,19 @@ At the end of a protocol 7 session, the summary shows which nodes logged the "aw
 
 The copies live in a temporary `f1r3fly-protocol-<N>-*` directory, removed when the session exits. A node that reports another version fails at startup with a message that names it, so a wrong build never passes. A shard adopted with `--skip-setup` is checked the same way. CI runs it with the manual `Protocol 7 suite` workflow (`.github/workflows/protocol-7.yml`), given a protocol 7 image.
 
+### Protocol 7 soak workloads
+
+A protocol 7 soak uses two workloads:
+
+| Workload | File | Run with |
+|----------|------|----------|
+| Preflight | `integration-tests/test/protocol-7-suite.txt` | `--protocol-version 7` |
+| Capacity escalation | `integration-tests/test/tests/custom/test_capacity.py` | `--protocol-version 7` and the same `CAPACITY_*` settings as at protocol 1 |
+
+`test_capacity.py` carries `@pytest.mark.protocol_version(1, 7)`, so it runs at protocol 1 and at protocol 7. The capacity shard puts a deploy queue in front of each validator. Use a `deploy-queue` from the same build as the node (`F1R3FLY_DEPLOY_QUEUE_BINARY` for the subprocess provider). An older queue drops the node's protocol version from its status, and the startup check then fails.
+
+At protocol 7, the capacity run cannot complete its setup until a known node-side deploy status defect at protocol 7, tracked privately, is fixed. The setup waits for each deploy's status to become Finalized.
+
 ---
 
 ## Image selection
