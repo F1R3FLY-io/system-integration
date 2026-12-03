@@ -10,6 +10,7 @@ sys.path.insert(0, str(REPO_ROOT / "integration-tests"))
 
 from test.infra.slashing import (  # noqa: E402
     MergeRejection,
+    Reissue,
     assert_reissues_allowed,
     classify_reissues,
     epoch_boundaries,
@@ -121,7 +122,8 @@ def test_merge_rejections_with_parents_are_read_from_the_log():
     assert merge_rejections([line]) == [
         MergeRejection(
             carriers=("aaaaaaaaaaaaaaaa",),
-            parents=frozenset({"cccccccccccccccc", "dddddddddddddddd"}),
+            parents=("cccccccccccccccc", "dddddddddddddddd"),
+            base="0000000000000000",
         )
     ]
 
@@ -135,59 +137,106 @@ def test_a_count_that_does_not_match_the_list_fails():
         merge_rejections(["DagMerger rejected 3 slashes: aaaaaaaaaaaaaaaa"])
 
 
-def _rejection(carrier, parents=None):
+def _rejection(*carriers, parents=None):
+    """A log line that rejects the slashes of ``carriers`` in a merge of
+    ``parents`` (block order, the first is the base)."""
     return MergeRejection(
-        carriers=(carrier[:16],),
-        parents=None if parents is None else frozenset(p[:16] for p in parents),
+        carriers=tuple(c[:16] for c in carriers),
+        parents=None if parents is None else tuple(p[:16] for p in parents),
+        base=None if parents is None else parents[0][:16],
+    )
+
+
+def _reissue(ancestors, parents, in_base=(), base_stake=BOND, block_hash=B):
+    return Reissue(
+        block_hash=block_hash,
+        parents=tuple(parents),
+        ancestors=frozenset(ancestors),
+        in_base=frozenset(in_base),
+        base_stake=base_stake,
     )
 
 
 def test_slashes_without_a_slashing_ancestor_are_not_reissues():
-    result = classify_reissues([(A, None), (B, None)], {}, [])
+    result = classify_reissues([A, B], [], [])
     assert (result.total, result.on_ancestor, result.rejected) == (2, 0, [])
 
 
 def test_a_slash_on_an_ancestor_that_no_merge_rejected_is_a_duplicate():
-    result = classify_reissues([(A, None), (B, A)], {B: [A]}, [_rejection(C)])
+    result = classify_reissues([A, B], [_reissue([A], [C, D])], [_rejection(C)])
     assert result.duplicates == [B[:10]]
     assert result.on_ancestor == 1
 
 
+def test_no_stake_in_the_main_parent_is_a_duplicate():
+    reissue = _reissue([A], [C, D], in_base=[A], base_stake=0)
+    result = classify_reissues([A, B], [reissue], [_rejection(A, parents=[C, D])])
+    assert result.duplicates == [B[:10]]
+
+
 def test_without_parents_in_the_log_a_rejected_ancestor_is_unknown():
-    result = classify_reissues([(A, None), (B, A)], {B: [A, C]}, [_rejection(A)])
+    result = classify_reissues([A, B], [_reissue([A], [D, C])], [_rejection(A)])
     assert result.rejected == [A[:10]]
     assert result.unknown == [B[:10]]
 
 
-def test_a_rejection_by_the_merge_of_the_blocks_parents_is_after_a_merge_rejection():
-    result = classify_reissues([(A, None), (B, A)], {B: [D, C]}, [_rejection(A, [C, D])])
+def test_a_rejection_by_the_blocks_own_merge_is_after_a_merge_rejection():
+    result = classify_reissues([A, B], [_reissue([A], [D, C])], [_rejection(A, parents=[D, C])])
     assert result.after_rejection == [B[:10]]
     assert result.on_ancestor == 1
 
 
+def test_a_merge_of_the_same_parents_in_another_order_does_not_explain_a_reissue():
+    result = classify_reissues([A, B], [_reissue([A], [D, C])], [_rejection(A, parents=[C, D])])
+    assert result.unknown == [B[:10]]
+
+
+def test_a_line_with_the_same_parents_and_another_base_does_not_explain_a_reissue():
+    line = MergeRejection(carriers=(A[:16],), parents=(D[:16], C[:16]), base=C[:16])
+    result = classify_reissues([A, B], [_reissue([A], [D, C])], [line])
+    assert result.unknown == [B[:10]]
+
+
 def test_a_merge_of_other_parents_does_not_explain_a_reissue():
-    result = classify_reissues([(A, None), (B, A)], {B: [C, D]}, [_rejection(A, [C, A])])
+    result = classify_reissues([A, B], [_reissue([A], [C, D])], [_rejection(A, parents=[C, A])])
     assert result.unknown == [B[:10]]
     assert result.duplicates == []
 
 
 def test_an_earlier_rejection_and_another_parent_set_is_unknown_not_a_duplicate():
     result = classify_reissues(
-        [(A, None), (B, A)],
-        {B: [C, D, E]},
-        [_rejection(A, [A, C]), _rejection(C, [D, E])],
+        [A, B],
+        [_reissue([A], [C, D, E])],
+        [_rejection(A, parents=[A, C]), _rejection(C, parents=[D, E])],
     )
     assert result.unknown == [B[:10]]
     assert result.duplicates == []
 
 
-def test_a_block_with_one_parent_stays_unknown():
-    result = classify_reissues([(A, None), (B, A)], {B: [C]}, [_rejection(A, [C, D])])
+def test_each_merged_slashing_ancestor_must_be_rejected_by_the_blocks_merge():
+    result = classify_reissues(
+        [A, C, B],
+        [_reissue([A, C], [D, E])],
+        [_rejection(A, parents=[D, E]), _rejection(C, parents=[A, D])],
+    )
     assert result.unknown == [B[:10]]
 
 
+def test_a_merged_slash_that_no_merge_rejected_is_a_duplicate_with_a_rejected_one():
+    result = classify_reissues(
+        [A, C, B], [_reissue([A, C], [D, E])], [_rejection(A, parents=[D, E])]
+    )
+    assert result.duplicates == [B[:10]]
+
+
+def test_an_ancestor_in_the_main_parents_lineage_needs_stake_in_the_main_parent():
+    reissue = _reissue([A, C], [D, E], in_base=[C])
+    result = classify_reissues([A, C, B], [reissue], [_rejection(A, parents=[D, E])])
+    assert result.after_rejection == [B[:10]]
+
+
 def test_the_summary_names_each_class():
-    summary = classify_reissues([(A, None), (B, A)], {B: [A]}, [_rejection(A)]).summary()
+    summary = classify_reissues([A, B], [_reissue([A], [A])], [_rejection(A)]).summary()
     assert "1 rejected by a merge" in summary
     assert "0 after a merge rejection" in summary
     assert "1 unknown" in summary
@@ -210,12 +259,9 @@ RUN_47031955058_LOG = [
 ]
 
 
-def _run_47031955058(parents=REISSUE_PARENTS, log=RUN_47031955058_LOG):
-    return classify_reissues(
-        [(FIRST_SLASH, None), (REISSUE, FIRST_SLASH)],
-        {REISSUE: parents},
-        merge_rejections(log),
-    )
+def _run_47031955058(parents=REISSUE_PARENTS, log=RUN_47031955058_LOG, base_stake=BOND):
+    reissue = _reissue([FIRST_SLASH], parents, base_stake=base_stake, block_hash=REISSUE)
+    return classify_reissues([FIRST_SLASH, REISSUE], [reissue], merge_rejections(log))
 
 
 def test_a_reissue_after_a_merge_rejection_passes():
@@ -231,6 +277,12 @@ def test_a_reissue_after_the_slash_took_effect_fails():
         assert_reissues_allowed(classified, "validator1")
 
 
+def test_a_reissue_on_a_main_parent_without_stake_fails():
+    classified = _run_47031955058(base_stake=0)
+    with pytest.raises(AssertionError, match="after the slash took effect.*40f379314e"):
+        assert_reissues_allowed(classified, "validator1")
+
+
 def test_a_reissue_that_the_log_cannot_explain_fails():
     other_parents = REISSUE_PARENTS[:2] + ["0df7274358daa5da" + "0" * 48]
     classified = _run_47031955058(parents=other_parents)
@@ -239,5 +291,11 @@ def test_a_reissue_that_the_log_cannot_explain_fails():
         assert_reissues_allowed(classified, "validator1")
 
 
+def test_a_reissue_whose_parents_are_in_another_order_fails():
+    reordered = [REISSUE_PARENTS[1], REISSUE_PARENTS[0], REISSUE_PARENTS[2]]
+    with pytest.raises(AssertionError, match="no logged merge rejection"):
+        assert_reissues_allowed(_run_47031955058(parents=reordered), "validator1")
+
+
 def test_slashes_without_a_slashing_ancestor_pass():
-    assert_reissues_allowed(classify_reissues([(FIRST_SLASH, None)], {}, []), "validator1")
+    assert_reissues_allowed(classify_reissues([FIRST_SLASH], [], []), "validator1")
