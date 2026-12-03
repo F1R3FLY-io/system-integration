@@ -162,9 +162,19 @@ Priority for new tests should be based on attack surface and production risk.
 
 This plan is historical. The 6-test revival landed first, then an expansion phase added 13 more tests covering the H1–H5 / M1–M6 / B1 threat coverage gaps (19 total), each on its own heartbeat-off shard.
 
-The node now slashes only equivocation: every other offence is judged against the receiving node's own state, so the block is rejected and its sender keeps its stake. The 19 tests are consolidated into four test functions (seven runs: one is parametrized over four shards) on a shard configured as production runs it — heartbeat on, the shard's fault-tolerance threshold and epoch, four validators of distinct stake and an observer — asserting what the network must agree on: the same verdict on every node, a slash finalized everywhere, and finalized stake and committee identical across nodes. See [test_slash.md](../integration-tests/test/docs/test_slash.md).
+The node now slashes only equivocation: every other offence is judged against the receiving node's own state, so the block is rejected and its sender keeps its stake. The 19 tests are consolidated into four test functions (seven runs: one is parametrized over four shards) on a shard configured as production runs it — heartbeat on, the shard's fault-tolerance threshold, an epoch of 10 blocks, four validators of distinct stake and an observer — asserting what the network must agree on: the same verdict on every node, a slash finalized everywhere, and finalized stake and committee identical across nodes. See [test_slash.md](../integration-tests/test/docs/test_slash.md).
+
+### Invariants at each epoch boundary (f1r3node-rust issue #1248)
+
+The shard closes an epoch every 10 blocks. After each slash, the chain runs to the second epoch boundary above the lowest slashing block, and the observer finalizes that boundary. Then the suite checks three invariants:
+
+1. **Committee.** No finalized block on a running node lists a validator with stake 0 in its bonds field. A node build without f1r3node-rust PR #1250 fails this check, because the PoS contract then puts slashed validators back in the active set at each boundary. Each node must check every block that the observer finalized in that range, by block hash.
+2. **Slash once.** On the finalized chain, the offender's stake drops from its bond to 0 in one block, and the coop vault rises by the bond in that block. Nothing else changes either value. A slash that a later block issues again must move nothing.
+3. **Reissue count.** For each evidence, the suite logs the number of finalized slash deploys, how many a DAG merge rejected, and how many have a slashing ancestor. It divides the last group into three classes. "After a merge rejection": the merge of the block's parents rejected the ancestor's slash, which needs a node build that logs the parents of the merge (f1r3node-rust PR #1250). "After the slash took effect": the block's pre-state had the slash, so the proposer slashed again. "Unknown": the log does not show the block's pre-state. This is data, not a failure condition. The ancestry assertion stays until the reissue case has a recorded classification. When a reissue occurs, the subprocess provider keeps the shard's data directories for the node team.
 
 - `integration-tests/test/tests/custom/test_slash.py` — the four test functions
+- `integration-tests/test/infra/slashing.py` — the epoch-boundary invariants and the reissue classification
+- `SubprocessProvider.keep_data_of_next_shard` — keeps the data directories of a shard with a reissue
 - `integration-tests/test/infra/p2p_client.py` — `NodeClient`, `p2p_protocol_client`, `generate_block_hash`, `slash_evidence`
 - `Node.p2p_address()` / `.tls_certificate()` / `.p2p_reply_host` — implemented by each provider
 - `integration-tests/test/infra/polling.py` — `wait_for_log_match`
