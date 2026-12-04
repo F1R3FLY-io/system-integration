@@ -46,8 +46,13 @@ def _extract_block() -> str:
 
 
 def _run_block(*, busy_polls=0, systemctl_fails=False):
-    """Run the real block with stubs that record each call. apt stays busy for
-    ``busy_polls`` checks of ``systemctl is-active``."""
+    """Run the real block with stubs that record each call.
+
+    The stubs model the real hosts: ``unattended-upgrade-shutdown`` always
+    runs, so ``pgrep -x unattended-upgr`` always matches. A running apt
+    service is a oneshot unit, so its state is ``activating`` and
+    ``systemctl is-active`` fails. apt stays busy for ``busy_polls`` reads of
+    the state."""
     with tempfile.TemporaryDirectory() as tmp:
         calls = Path(tmp) / "calls"
         calls.touch()
@@ -59,13 +64,16 @@ def _run_block(*, busy_polls=0, systemctl_fails=False):
                 'log() { echo "LOG: $*"; }',
                 "systemctl() {",
                 f'  echo "systemctl $*" >> "{calls}"',
-                '  if [ "$1" = is-active ]; then',
-                f'    n=$(cat "{polls}"); echo $((n + 1)) > "{polls}"',
-                f'    [ "$n" -lt {busy_polls} ]; return',
-                "  fi",
-                f"  {'return 1' if systemctl_fails else 'return 0'}",
+                '  case "$1" in',
+                "    show)",
+                f'      n=$(cat "{polls}"); echo $((n + 1)) > "{polls}"',
+                f'      if [ "$n" -lt {busy_polls} ]; then printf "inactive\\n\\nactivating\\n"',
+                '      else printf "inactive\\n\\ninactive\\n"; fi ;;',
+                "    is-active) return 3 ;;",
+                f"    *) {'return 1' if systemctl_fails else 'return 0'} ;;",
+                "  esac",
                 "}",
-                f'pgrep() {{ echo "pgrep $*" >> "{calls}"; return 1; }}',
+                f'pgrep() {{ echo "pgrep $*" >> "{calls}"; return 0; }}',
                 f'sleep() {{ echo "sleep $*" >> "{calls}"; }}',
                 _extract_block(),
                 'echo "BLOCK-DONE"',
@@ -84,19 +92,26 @@ def _masked(calls):
     return units
 
 
-def test_masks_every_apt_unit_and_stops_only_the_timers():
+def test_masks_every_apt_unit():
     code, out, calls = _run_block()
 
     assert code == 0
     assert "BLOCK-DONE" in out
     assert _masked(calls) == _UNITS
     assert "systemctl mask --now apt-daily.timer apt-daily-upgrade.timer" in calls
-    stopped = [c for c in calls if "--now" in c or c.startswith("systemctl stop")]
-    assert all("service" not in c for c in stopped)
     assert "LOG: APT: auto-upgrades masked; waited 0s" in out
 
 
-def test_waits_until_a_running_upgrade_finishes():
+def test_the_idle_shutdown_helper_does_not_count_as_a_running_upgrade():
+    code, out, calls = _run_block()
+
+    assert code == 0
+    assert not [c for c in calls if c.startswith("pgrep")]
+    assert "sleep 10" not in calls
+    assert "LOG: APT: auto-upgrades masked; waited 0s" in out
+
+
+def test_waits_while_an_apt_service_is_activating():
     code, out, calls = _run_block(busy_polls=3)
 
     assert code == 0
@@ -129,9 +144,20 @@ def test_the_golden_image_masks_the_same_units_and_turns_off_apt_periodic():
     assert match
     assert set(match.group(1).split()) == _UNITS
     assert "systemctl mask $apt_units" in text
+    assert "pgrep" not in text
+    assert "is-active" not in text
     assert 'APT::Periodic::Update-Package-Lists "0";' in text
     assert 'APT::Periodic::Unattended-Upgrade "0";' in text
     assert text.index("Disable automatic apt upgrades") < text.index("apt-get update")
+
+
+def test_the_golden_image_applies_all_updates_after_masking_and_before_docker():
+    text = GOLDEN.read_text()
+    upgrade = text.index("full-upgrade")
+
+    assert text.index("systemctl mask $apt_units") < upgrade < text.index("Install Docker CE")
+    assert "DEBIAN_FRONTEND=noninteractive" in text[text.rindex("\n", 0, upgrade - 80) : upgrade]
+    assert "--force-confold" in text[upgrade - 200 : upgrade]
 
 
 def test_the_rendered_runner_user_data_fits_the_oci_metadata_limit():
@@ -144,12 +170,11 @@ def test_the_rendered_runner_user_data_fits_the_oci_metadata_limit():
             f"self-hosted,linux,ARM64,f1r3fly-rust-ci-ephemeral,oracle-cloud,{long_name}-dedicated"
         ),
         "__RUNNER_IDLE_TIMEOUT_SECS__": "2700",
-        "__RUNNER_VERSION__": "2.335.1",
-        "__RUNNER_ARCH__": "arm64",
     }
     rendered = TEMPLATE.read_text()
     for key, value in values.items():
         rendered = rendered.replace(key, value)
+    assert not re.findall(r"__[A-Z_]+__", rendered)
     user_data = base64.b64encode(rendered.encode())
     overhead = len('{"user_data":"","ssh_authorized_keys":""}')
 

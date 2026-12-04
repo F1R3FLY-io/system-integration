@@ -267,12 +267,12 @@ write_files:
       }
 
       # Mask auto-upgrades: a systemd re-exec breaks runc (run 47391951628).
-      # A running upgrade finishes; wait at most 900s.
+      # A running apt job (oneshot, so "activating") finishes; wait <= 900s.
       systemctl mask --now apt-daily.timer apt-daily-upgrade.timer || log "WARN: apt timers"
       systemctl mask apt-daily.service apt-daily-upgrade.service unattended-upgrades.service || log "WARN: apt units"
       w=0
-      while [ $w -lt 900 ] && { systemctl is-active -q apt-daily.service apt-daily-upgrade.service ||
-        pgrep -x 'apt|apt-get|dpkg|unattended-upgr' >/dev/null; }; do sleep 10; w=$((w + 10)); done
+      while [ $w -lt 900 ] && grep -qE '^(activating|active|deactivating)$' <<<"$(systemctl show -p ActiveState \
+        --value apt-daily.service apt-daily-upgrade.service)"; do sleep 10; w=$((w + 10)); done
       log "APT: auto-upgrades masked; waited ${w}s"
 
       # Docker bridge ingress. The stock OCI Ubuntu image ends its iptables

@@ -54,17 +54,19 @@ write_files:
       log "=== Disable automatic apt upgrades ==="
       # An upgrade that re-executes systemd breaks runc during a job
       # (f1r3node-rust CI run 47391951628). Security updates come only from
-      # a rebake. The same units are masked in cloud-init-runner.yml.tmpl.
+      # a rebake, which applies them below. The same units are masked in
+      # cloud-init-runner.yml.tmpl.
       apt_units="apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service"
-      systemctl stop apt-daily.timer apt-daily-upgrade.timer
       systemctl mask $apt_units
+      systemctl stop apt-daily.timer apt-daily-upgrade.timer || log "WARN: could not stop the apt timers"
       cat > /etc/apt/apt.conf.d/99-ci-no-auto-upgrades <<'EOF'
       APT::Periodic::Update-Package-Lists "0";
       APT::Periodic::Unattended-Upgrade "0";
       EOF
+      # The apt services are oneshot units: "activating" while they run.
       apt_wait=0
-      while systemctl is-active --quiet apt-daily.service apt-daily-upgrade.service ||
-        pgrep -x 'apt|apt-get|dpkg|unattended-upgr' >/dev/null; do
+      while grep -qE '^(activating|active|deactivating)$' <<<"$(systemctl show -p ActiveState \
+        --value apt-daily.service apt-daily-upgrade.service)"; do
         if [ "$apt_wait" -ge 900 ]; then
           log "apt still busy after ${apt_wait}s; the bake stops"
           exit 1
@@ -72,6 +74,11 @@ write_files:
         sleep 10
         apt_wait=$((apt_wait + 10))
       done
+
+      log "=== Apply all package updates, security updates included ==="
+      apt-get update -qq
+      DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -y -qq \
+        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade
 
       log "=== Install Docker CE ==="
       install -m 0755 -d /etc/apt/keyrings

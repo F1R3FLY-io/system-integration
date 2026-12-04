@@ -183,11 +183,11 @@ The runner agent self-updates at registration if newer (no `--disableupdate` fla
 
 ### Automatic package upgrades are off
 
-The golden image masks `apt-daily.timer`, `apt-daily-upgrade.timer`, `apt-daily.service`, `apt-daily-upgrade.service` and `unattended-upgrades.service`. It also sets `APT::Periodic::Update-Package-Lists` and `APT::Periodic::Unattended-Upgrade` to `"0"`. `cloud-init-runner.yml.tmpl` masks the same units before the runner registers, so that images baked before this change are also safe. If an upgrade has already started, the runner waits for it to finish, for 900 seconds at most.
+The golden image masks `apt-daily.timer`, `apt-daily-upgrade.timer`, `apt-daily.service`, `apt-daily-upgrade.service` and `unattended-upgrades.service`. It also sets `APT::Periodic::Update-Package-Lists` and `APT::Periodic::Unattended-Upgrade` to `"0"`. `cloud-init-runner.yml.tmpl` masks the same units before the runner registers, so that images baked before this change are also safe. If `apt-daily.service` or `apt-daily-upgrade.service` has already started, the runner waits for it to finish, for 900 seconds at most. These are oneshot units, so their state is `activating` while they run. The wait does not look at processes: `unattended-upgrades.service` keeps an idle shutdown helper (`unattended-upgrade-shutdown`) running on every boot.
 
 The reason: an automatic upgrade can make systemd re-execute during a job. runc then cannot start a container ("Message recipient disconnected from message bus without replying"). This occurred in f1r3node-rust CI run 47391951628, about 12 minutes after the runner booted.
 
-Thus the runners get security updates only from a re-bake. Re-bake both images at least monthly, and also when Ubuntu publishes a security notice for `systemd`, `docker-ce`, `containerd.io`, `runc` or the kernel.
+Thus the runners get security updates only from a re-bake. Each bake runs `apt-get full-upgrade` before it installs Docker, so a new image has all the updates that were published on the day of the bake, kernel updates included. Re-bake both images at least monthly, and also when Ubuntu publishes a security notice for `systemd`, `docker-ce`, `containerd.io`, `runc` or the kernel.
 
 ### User-data size
 
