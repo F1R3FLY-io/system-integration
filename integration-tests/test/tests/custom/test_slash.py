@@ -390,24 +390,32 @@ def _pre_state_mismatch(pre_state: bytes) -> re.Pattern:
 
 
 def _assert_rejections_only_of(
-    nodes: Sequence[Node], judge: Node, block_hash: bytes, pre_state: bytes
+    provider, names: Sequence[str], judge: str, block_hash: bytes, pre_state: bytes
 ) -> None:
     """The test allows ``InvalidTransaction`` and ``ComputedPreStateMismatch``
     in the log scan for one forged block. Every such line must be on
-    ``judge`` and name that block or its forged pre-state."""
+    ``judge`` and name that block or its forged pre-state.
+
+    The check reads the logs that the shard teardown keeps for the log scan,
+    so it does not read the log of a running node a second time."""
+    snapshots = {s.name: s for s in provider.retired_log_snapshots if s.name in names}
+    missing = sorted(set(names) - set(snapshots))
+    assert not missing, f"No teardown log of {missing}"
+    unread = [f"{s.name}: {s.read_error}" for s in snapshots.values() if s.read_error]
+    assert not unread, f"Could not read the teardown logs: {unread}"
     invalid = FORBIDDEN_PATTERNS["InvalidTransaction"]
     mismatch = FORBIDDEN_PATTERNS["ComputedPreStateMismatch"]
-    names = (block_hash.hex()[:10], pre_state.hex()[:10])
+    hashes = (block_hash.hex()[:10], pre_state.hex()[:10])
     other = []
-    for node in nodes:
-        for line in node.iter_log_lines():
+    for name in names:
+        for line in snapshots[name].log_text.splitlines():
             if not (invalid.search(line) or mismatch.search(line)):
                 continue
-            if node is not judge or not any(name in line for name in names):
-                other.append(f"{node.name}: {line[:250]}")
+            if name != judge or not any(h in line for h in hashes):
+                other.append(f"{name}: {line[:250]}")
     assert not other, (
         f"InvalidTransaction or a pre-state mismatch other than the rejection of "
-        f"{names[0]} on {judge.name}: {other[:5]}"
+        f"{hashes[0]} on {judge}: {other[:5]}"
     )
 
 
@@ -1151,9 +1159,10 @@ def test_equivocation_is_slashed_network_wide(provider, timeouts) -> None:
             _assert_never_finalized(running, again_hash)
             _await_finalized_stake(ro, stake, timeouts, "unchanged by the second slash")
             _assert_validators_live([(v4, VALIDATOR4_ID)], running, timeouts)
-            _assert_rejections_only_of(shard.all_nodes, v3, child_hash, forged_pre_state)
         finally:
             paused.resume_all()
+        names = [node.name for node in shard.all_nodes]
+    _assert_rejections_only_of(provider, names, v3.name, child_hash, forged_pre_state)
 
 
 def _child_by(client: NodeClient, node: Node, identity, parent: bytes) -> Optional[str]:

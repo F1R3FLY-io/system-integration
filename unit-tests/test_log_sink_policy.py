@@ -297,6 +297,7 @@ class _RotatingFileSink:
         self.stderr = ""
         self.stream_written = _now()
         monkeypatch.setattr(docker_mod, "_docker", self.docker)
+        monkeypatch.setattr(docker_mod, "_LOG_READ_BACKOFF", (0,) * 5)
 
     def rotate(self, new_text):
         self.files[self.retired] = self.files.pop(self.live)
@@ -410,6 +411,41 @@ def test_file_read_failure_does_not_change_log_source(monkeypatch):
         handle.logs()
     sink.cat_status = 0
     assert handle.logs() == expected
+    assert sink.fallback_calls == 0
+
+
+def _rotate_before_each_cat(sink, count):
+    rotations = iter([(n, _record("INFO", f"after rotation {n}")) for n in range(1, count + 1)])
+
+    def rotate():
+        n, text = next(rotations, (None, None))
+        if n is None:
+            return
+        sink.files[f"{sink.live}.{n:020d}"] = sink.files.pop(sink.live)
+        sink.files[sink.live] = text
+        sink.before_cat = rotate
+
+    sink.before_cat = rotate
+
+
+def test_a_read_waits_longer_after_each_rotation_until_the_inventory_is_stable(monkeypatch):
+    sink = _RotatingFileSink(monkeypatch)
+    backoff = (0.01, 0.02, 0.03, 0.04, 0.05)
+    monkeypatch.setattr(docker_mod, "_LOG_READ_BACKOFF", backoff)
+    _rotate_before_each_cat(sink, 5)
+    pauses = []
+    monkeypatch.setattr(docker_mod.time, "sleep", pauses.append)
+    text = _handle().logs()
+    assert pauses == [0, *backoff]
+    assert "startup" in text and "after rotation 5" in text
+    assert sink.fallback_calls == 0
+
+
+def test_a_read_fails_when_the_log_rotates_during_every_attempt(monkeypatch):
+    sink = _RotatingFileSink(monkeypatch)
+    _rotate_before_each_cat(sink, 6)
+    with pytest.raises(RuntimeError, match="stable log inventory"):
+        _handle().logs()
     assert sink.fallback_calls == 0
 
 
