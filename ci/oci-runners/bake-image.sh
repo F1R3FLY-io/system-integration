@@ -146,7 +146,7 @@ echo "  Instance: $INSTANCE_OCID"
 GOLDEN_INSTANCE_OCID="$INSTANCE_OCID"
 
 echo "=== [2/6] Waiting for golden bootstrap to complete (instance reaches STOPPED) ==="
-echo "    Expected ~6-10 min: apt installs, Docker, Python, Rust, OCI CLI, runner agent, node test image pull"
+echo "    Expected ~6-15 min: apt wait, full-upgrade, apt installs, Docker, Python, Rust, OCI CLI, runner agent, node test image pull"
 # Golden bootstrap completion check. The bootstrap writes its last log line to
 # the serial console, and OCI keeps the console history of a powered-off VM.
 _golden_bootstrap_finished() {
@@ -164,14 +164,19 @@ _golden_bootstrap_finished() {
 }
 
 # Poll for STOPPED. cloud-init ends with `shutdown -h +1` (1-min grace).
-# Two-stage wait:
+# Only that shutdown makes OCI report STOPPED by itself:
 #   * up to ~15 min for OCI to natively see STOPPED
-#   * if still RUNNING by then, send SOFTSTOP — OS has almost certainly
-#     completed shutdown by then; this nudges OCI's view to catch up.
-#     SOFTSTOP is a no-op signal if the OS is already down.
-#   * then poll another ~15 min for STOPPED.
-deadline=$(($(date +%s) + 1500))     # 25 min total
-softstop_after=$(($(date +%s) + 900))  # nudge OCI after 15 min
+#   * after that, read the console once a minute. When it shows the last
+#     line of the bootstrap, send SOFTSTOP: the OS has shut down, and this
+#     nudges OCI's view to catch up. A SOFTSTOP is never sent before that
+#     line, because it would stop a bootstrap that has not finished, and the
+#     image would then have no dependencies. A console that cannot be read
+#     is read again on the next check.
+#   * the bake fails at the deadline (40 min). The golden apt wait (up to
+#     15 min) and the full-upgrade make a slow bootstrap legitimate.
+deadline=$(($(date +%s) + 2400))     # 40 min total
+softstop_after=$(($(date +%s) + 900))  # console checks start after 15 min
+next_check=$softstop_after
 softstop_sent=0
 while true; do
   state=$(oci compute instance get --instance-id "$INSTANCE_OCID" --query 'data."lifecycle-state"' --raw-output 2>/dev/null || echo "?")
@@ -180,20 +185,18 @@ while true; do
     break
   fi
   now=$(date +%s)
-  if [[ $softstop_sent -eq 0 && $now -ge $softstop_after ]]; then
-    # A SOFTSTOP stops the VM whether or not the bootstrap finished, and the
-    # image is then made from a VM without its dependencies. Only the
-    # bootstrap's own shutdown makes OCI report STOPPED before this point.
-    if ! _golden_bootstrap_finished "$INSTANCE_OCID"; then
-      echo "ERROR: golden bootstrap did not finish within 15 min; no image is made" >&2
-      exit 1
+  if [[ $softstop_sent -eq 0 && $now -ge $next_check ]]; then
+    next_check=$((now + 60))
+    if _golden_bootstrap_finished "$INSTANCE_OCID"; then
+      echo "  [$(date +%H:%M:%S)] bootstrap complete, still RUNNING — issuing SOFTSTOP to nudge OCI's view"
+      oci compute instance action --instance-id "$INSTANCE_OCID" --action SOFTSTOP --query 'data."lifecycle-state"' --raw-output >/dev/null 2>&1 || true
+      softstop_sent=1
+    else
+      echo "  [$(date +%H:%M:%S)] console has no 'Golden bootstrap complete' yet; checking again in 60s"
     fi
-    echo "  [$(date +%H:%M:%S)] still RUNNING after 15 min — issuing SOFTSTOP to nudge OCI's view"
-    oci compute instance action --instance-id "$INSTANCE_OCID" --action SOFTSTOP --query 'data."lifecycle-state"' --raw-output >/dev/null 2>&1 || true
-    softstop_sent=1
   fi
   if [[ $now -ge $deadline ]]; then
-    echo "ERROR: golden instance never reached STOPPED within 25 min (even after SOFTSTOP)" >&2
+    echo "ERROR: golden instance never reached STOPPED within 40 min; no image is made" >&2
     exit 1
   fi
   sleep 20

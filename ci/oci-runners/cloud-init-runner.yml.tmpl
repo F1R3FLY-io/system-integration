@@ -273,6 +273,7 @@ write_files:
       w=0
       while [ $w -lt 900 ] && grep -qE '^(activating|active|deactivating)$' <<<"$(systemctl show -p ActiveState \
         --value apt-daily.service apt-daily-upgrade.service)"; do sleep 10; w=$((w + 10)); done
+      [ $w -lt 900 ] || log "WARN: apt still busy after 900s"
       log "APT: auto-upgrades masked; waited ${w}s"
 
       # Docker bridge ingress. The stock OCI Ubuntu image ends its iptables

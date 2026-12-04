@@ -51,6 +51,14 @@ write_files:
 
       log() { echo "[$(date -Iseconds)] $*"; }
 
+      # needrestart must not restart services during the bake. After the
+      # package upgrade, every later apt call would find services on replaced
+      # libraries. A restart of cloud-final.service started a second cloud-init
+      # run, whose apt process held the apt lock when the Docker step ran
+      # (arm64 bake, 2026-12-04). The VM shuts down after the bake, so no
+      # restart is needed. The export covers every apt call in this script.
+      export NEEDRESTART_SUSPEND=1
+
       log "=== Disable automatic apt upgrades ==="
       # An upgrade that re-executes systemd breaks runc during a job
       # (f1r3node-rust CI run 47391951628). Security updates come only from
@@ -76,12 +84,8 @@ write_files:
       done
 
       log "=== Apply all package updates, security updates included ==="
-      # NEEDRESTART_SUSPEND: needrestart must not restart services here. A
-      # restart of cloud-final.service started a second cloud-init run, whose
-      # apt process held the apt lock when the Docker step ran (arm64 bake,
-      # 2026-12-04). The VM shuts down after the bake, so no restart is needed.
       apt-get update -qq
-      DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -y -qq \
+      DEBIAN_FRONTEND=noninteractive apt-get -y -qq \
         -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade
 
       log "=== Install Docker CE ==="

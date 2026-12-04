@@ -117,6 +117,7 @@ def test_waits_while_an_apt_service_is_activating():
     assert code == 0
     assert calls.count("sleep 10") == 3
     assert "LOG: APT: auto-upgrades masked; waited 30s" in out
+    assert "WARN" not in out
 
 
 def test_gives_up_after_900_seconds_and_goes_on():
@@ -125,6 +126,7 @@ def test_gives_up_after_900_seconds_and_goes_on():
     assert code == 0
     assert "BLOCK-DONE" in out
     assert calls.count("sleep 10") == 90
+    assert "LOG: WARN: apt still busy after 900s" in out
     assert "LOG: APT: auto-upgrades masked; waited 900s" in out
 
 

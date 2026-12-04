@@ -193,13 +193,74 @@ def test_check_fails_closed_when_the_console_cannot_be_read(tmp_path):
         assert "NOT-FINISHED" in out
 
 
-def test_softstop_runs_only_after_the_completion_check():
+def _extract_wait_loop() -> str:
     text = BAKE_SCRIPT.read_text()
-    check = text.index('if ! _golden_bootstrap_finished "$INSTANCE_OCID"')
-    softstop = text.index("--action SOFTSTOP")
+    start = text.index("# Poll for STOPPED.")
+    end = text.index('echo "=== [3/6]', start)
+    return text[start:end]
 
-    assert check < softstop
-    assert "exit 1" in text[check:softstop]
+
+def _run_wait_loop(tmp_path: Path, *, finished_at: int | None, stops_at: int | None = None):
+    """Run the real wait loop with a fake clock that ``sleep`` advances.
+
+    The bootstrap finishes at ``finished_at`` seconds (never when None). OCI
+    reports STOPPED after a SOFTSTOP, or by itself at ``stops_at``."""
+    clock = tmp_path / "clock"
+    clock.write_text("0")
+    calls = tmp_path / "calls"
+    calls.write_text("")
+    soft = tmp_path / "softstop"
+    script = tmp_path / "loop.sh"
+    finished = "false" if finished_at is None else f'[ "$(cat "{clock}")" -ge {finished_at} ]'
+    stopped = "false" if stops_at is None else f'[ "$(cat "{clock}")" -ge {stops_at} ]'
+    script.write_text(
+        "set -euo pipefail\n"
+        'INSTANCE_OCID="ocid1.instance.TEST"\n'
+        f'date() {{ if [ "$1" = +%s ]; then cat "{clock}"; else echo T; fi; }}\n'
+        f'sleep() {{ echo $(( $(cat "{clock}") + $1 )) > "{clock}"; }}\n'
+        f'_golden_bootstrap_finished() {{ echo check >> "{calls}"; {finished}; }}\n'
+        "oci() {\n"
+        f'  echo "$*" >> "{calls}"\n'
+        '  case "$2" in\n'
+        f'    instance) if [ -f "{soft}" ] || {stopped}; then echo STOPPED;\n'
+        "      else echo RUNNING; fi ;;\n"
+        "  esac\n"
+        f'  case "$*" in *SOFTSTOP*) touch "{soft}" ;; esac\n'
+        "}\n"
+        f"{_extract_wait_loop()}\n"
+        'echo "LOOP-DONE at $(cat ' + f'"{clock}"' + ')"\n'
+    )
+    proc = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=30)
+    return proc.returncode, proc.stdout + proc.stderr, calls.read_text().splitlines()
+
+
+def test_a_normal_shutdown_needs_no_console_check(tmp_path):
+    rc, out, calls = _run_wait_loop(tmp_path, finished_at=300, stops_at=360)
+
+    assert rc == 0
+    assert "LOOP-DONE" in out
+    assert "check" not in calls
+    assert not [c for c in calls if "SOFTSTOP" in c]
+
+
+def test_a_slow_bootstrap_gets_its_softstop_after_it_finishes(tmp_path):
+    rc, out, calls = _run_wait_loop(tmp_path, finished_at=1020)
+
+    assert rc == 0
+    assert "LOOP-DONE" in out
+    soft = [i for i, c in enumerate(calls) if "SOFTSTOP" in c]
+    assert len(soft) == 1
+    assert calls.count("check") >= 3
+    assert "no 'Golden bootstrap complete' yet" in out
+
+
+def test_a_bootstrap_that_never_finishes_fails_at_the_deadline_without_softstop(tmp_path):
+    rc, out, calls = _run_wait_loop(tmp_path, finished_at=None)
+
+    assert rc == 1
+    assert "never reached STOPPED within 40 min" in out
+    assert not [c for c in calls if "SOFTSTOP" in c]
+    assert calls.count("check") <= 26
 
 
 def test_the_check_matches_the_last_line_of_the_golden_bootstrap():
@@ -207,9 +268,10 @@ def test_the_check_matches_the_last_line_of_the_golden_bootstrap():
     assert 'grep -aq "Golden bootstrap complete"' in BAKE_SCRIPT.read_text()
 
 
-def test_the_bake_upgrade_does_not_restart_services():
+def test_needrestart_is_suspended_for_every_apt_call_of_the_bake():
     text = GOLDEN.read_text()
-    upgrade = text.index("full-upgrade")
+    export = text.index("export NEEDRESTART_SUSPEND=1")
 
-    assert "NEEDRESTART_SUSPEND=1" in text[upgrade - 300 : upgrade]
-    assert "NEEDRESTART_MODE=a" not in text
+    assert export < text.index("apt-get")
+    assert export < text.index("full-upgrade")
+    assert "NEEDRESTART_MODE" not in text
