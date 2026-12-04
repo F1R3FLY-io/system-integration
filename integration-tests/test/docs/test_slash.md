@@ -36,10 +36,10 @@ Then: the chain keeps finalizing, no forged block and no slash finalizes, finali
 ### `test_equivocation_is_slashed_network_wide`
 
 1. v1 moves on, then signs a sibling of its previous block and goes quiet; only v2 receives the sibling (`IgnorableEquivocation`).
-2. v2 signs a sibling of its latest block and goes quiet; v3 first receives a block built on v2's sibling and holds it until the sibling arrives (v3 asks the test's P2P client for the sibling and does not start to validate the block), then receives the sibling (`AdmissibleEquivocation`) and only then validates the held block.
+2. v2 signs a sibling of its latest block and goes quiet; v3 first receives a block built on v2's sibling and holds it until the sibling arrives (v3 asks the test's P2P client for the sibling and does not start to validate the block), then receives the sibling (`AdmissibleEquivocation`) and only then validates the held block. The held block claims a random pre-state hash that no merge makes. The node checks a block's pre-state before its rejected deploys, so v3 always logs `Computed pre-state hash ... does not equal block's pre-state hash <forged[:10]>...` and then records the block as `InvalidTransaction`. The test waits for both lines on v3, and no running node finalizes the block. The test allows `InvalidTransaction` and `ComputedPreStateMismatch` in the log scan, and at the end it checks that every such line is on v3 and names the held block or its forged pre-state.
 3. v3's next block slashes v1 again; v4 and the observer reject it (`UnauthorizedSlashDeploy`, v1 has no stake left) and it never finalizes. v3 then stays silent; v4 holds the stake that keeps finalizing.
 
-After each slash: it finalizes on every running node; finalized stake and the committee agree everywhere; every honest validator still gets blocks finalized. Honest proposers that see the evidence first may each slash in parallel blocks, and the merge keeps one; no block may slash again on top of a block that already did.
+After each slash: it finalizes on every running node; finalized stake and the committee agree everywhere; every honest validator still gets blocks finalized. Honest proposers that see the evidence first may each slash in parallel blocks, and the merge keeps one. A block may slash again on top of a block that already did only under the reissue conditions in [Key assertions](#key-assertions).
 
 ### `test_twins_are_judged_alike_whichever_arrives_first`
 
@@ -62,7 +62,7 @@ v2 stays silent for 40 blocks while the others propose, then returns. Nobody is 
 ## Key assertions
 
 - **Verdict:** each receiving node logs `Recording invalid block <hash[:10]>... for <Variant>.` A hash mismatch has no log line, so the test reads `block_integrity_rejected` from the node's `/metrics` (`infra/metrics.metric_value`). A block held until a block it cites arrives has no log line either. The node asks its peers for the missing block, so the test waits for each judge to ask its P2P client for that hash. Only the injected block cites the missing block, so the request ties the verdict to the injected block. The test also checks that the node does not log `Block <hash[:10]>... processing started.` for the held block until its dependency arrives.
-- **Finalized slash:** slashes are read from blocks every node has finalized (`slash_evidence`), keyed by the hashes of the two blocks their evidence names, which pyf1r3fly recomputes from the commitments. A block that slashes the same pair of blocks twice fails the test, as does a slash on top of a block that already slashed that pair.
+- **Finalized slash:** slashes are read from blocks every node has finalized (`slash_evidence`), keyed by the hashes of the two blocks their evidence names, which pyf1r3fly recomputes from the commitments. A block that slashes the same pair of blocks twice fails the test. A slash on top of a block that already slashed that pair fails the test unless both reissue conditions below are true.
 - **Stake:** read from the finalized state (`readonly.pos.get_bonds()`). A block's `bonds` field is the committee at its finalized floor and does not show its own slash.
 - **Committee:** the bonds field of a block every node has finalized, identical on every node.
 - **Epoch boundaries:** after each slash, the chain runs to the second epoch boundary above the lowest slashing block. The epoch length comes from the node (`GET /api/epoch`). The suite also waits until the observer finalizes that boundary, so the checked heights always include it. Then:
@@ -93,7 +93,7 @@ v2 stays silent for 40 blocks while the others propose, then returns. Nobody is 
 - `infra/p2p_client.py`: `NodeClient` handshakes for the node's network and chain identity, fetches blocks, pushes forged ones and waits for a node to request a block. It fails at once when a node refuses a message instead of acknowledging it. `slash_evidence` lists the block-hash pair each of a block's slashes proves.
 - `Node.p2p_address()`, `Node.tls_certificate()`, `Node.p2p_reply_host`, implemented by each provider.
 - `ShardConfig.extra_wallets` funds validator 4's vault, which the default genesis wallets leave empty.
-- `@pytest.mark.allow_forbidden_patterns(...)` per test, allowing exactly the log patterns its forgeries provoke.
+- `@pytest.mark.allow_forbidden_patterns(...)` per test, allowing the log patterns its forgeries provoke. The scan cannot limit a pattern to one node or block, so `test_equivocation_is_slashed_network_wide` checks in the test that its allowed patterns occur only for its forged block.
 
 ## Related
 
