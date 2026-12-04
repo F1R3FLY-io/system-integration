@@ -179,4 +179,16 @@ The baked image freezes a snapshot of:
   ephemeral-port race that surfaces as `Address already in use` at
   rnode bind time under subprocess provider.
 
-The runner agent self-updates at registration if newer (no `--disableupdate` flag), so a stale baked agent is auto-recovered. But the **node test image** is frozen as baked — re-bake when the node image is bumped or every quarter.
+The runner agent self-updates at registration if newer (no `--disableupdate` flag), so a stale baked agent is auto-recovered. But the **node test image** is frozen as baked — re-bake when the node image is bumped, and at least monthly for security updates (see below).
+
+### Automatic package upgrades are off
+
+The golden image masks `apt-daily.timer`, `apt-daily-upgrade.timer`, `apt-daily.service`, `apt-daily-upgrade.service` and `unattended-upgrades.service`. It also sets `APT::Periodic::Update-Package-Lists` and `APT::Periodic::Unattended-Upgrade` to `"0"`. `cloud-init-runner.yml.tmpl` masks the same units before the runner registers, so that images baked before this change are also safe. If an upgrade has already started, the runner waits for it to finish, for 900 seconds at most.
+
+The reason: an automatic upgrade can make systemd re-execute during a job. runc then cannot start a container ("Message recipient disconnected from message bus without replying"). This occurred in f1r3node-rust CI run 47391951628, about 12 minutes after the runner booted.
+
+Thus the runners get security updates only from a re-bake. Re-bake both images at least monthly, and also when Ubuntu publishes a security notice for `systemd`, `docker-ce`, `containerd.io`, `runc` or the kernel.
+
+### User-data size
+
+OCI limits the instance metadata to 32,000 bytes. The base64 user data from `cloud-init-runner.yml.tmpl` and the SSH key must fit in this limit. `unit-tests/test_runner_auto_upgrades.py` renders the template with long values and checks the size. Keep new blocks in the template short.

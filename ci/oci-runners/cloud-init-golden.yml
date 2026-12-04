@@ -51,6 +51,28 @@ write_files:
 
       log() { echo "[$(date -Iseconds)] $*"; }
 
+      log "=== Disable automatic apt upgrades ==="
+      # An upgrade that re-executes systemd breaks runc during a job
+      # (f1r3node-rust CI run 47391951628). Security updates come only from
+      # a rebake. The same units are masked in cloud-init-runner.yml.tmpl.
+      apt_units="apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service"
+      systemctl stop apt-daily.timer apt-daily-upgrade.timer
+      systemctl mask $apt_units
+      cat > /etc/apt/apt.conf.d/99-ci-no-auto-upgrades <<'EOF'
+      APT::Periodic::Update-Package-Lists "0";
+      APT::Periodic::Unattended-Upgrade "0";
+      EOF
+      apt_wait=0
+      while systemctl is-active --quiet apt-daily.service apt-daily-upgrade.service ||
+        pgrep -x 'apt|apt-get|dpkg|unattended-upgr' >/dev/null; do
+        if [ "$apt_wait" -ge 900 ]; then
+          log "apt still busy after ${apt_wait}s; the bake stops"
+          exit 1
+        fi
+        sleep 10
+        apt_wait=$((apt_wait + 10))
+      done
+
       log "=== Install Docker CE ==="
       install -m 0755 -d /etc/apt/keyrings
       curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
