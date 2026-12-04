@@ -1010,7 +1010,9 @@ def test_rejected_offences_do_not_punish(provider, timeouts, pair: str) -> None:
 
 
 @pytest.mark.timeout(2400)
-@pytest.mark.allow_forbidden_patterns("RecordingInvalidBlock")
+@pytest.mark.allow_forbidden_patterns(
+    "RecordingInvalidBlock", "InvalidTransaction", "ComputedPreStateMismatch"
+)
 def test_equivocation_is_slashed_network_wide(provider, timeouts) -> None:
     """Equivocators are slashed once, on every node, whichever node first
     holds the evidence and however late the second block comes.
@@ -1019,7 +1021,10 @@ def test_equivocation_is_slashed_network_wide(provider, timeouts) -> None:
        only v2 receives the sibling.
     2. v2 signs a sibling of its latest block and goes quiet; v3 first
        receives a block built on the sibling, asks for the sibling as a
-       dependency, then receives it.
+       dependency, then receives it. The block copies the sibling's state
+       hashes and rejected deploys, so v3 records it as invalid, for
+       ``InvalidRejectedDeploy`` or ``InvalidTransaction``, and never
+       finalizes it.
     3. v3's next block slashes v1 again; v4 and the observer reject it, since
        v1 has no stake left, and v3 stays silent.
 
@@ -1075,6 +1080,11 @@ def test_equivocation_is_slashed_network_wide(provider, timeouts) -> None:
             # Only the test sent the child, so v3 validates it now only if it
             # held the child until the sibling arrived.
             wait_for_log_match(v3, _processing(child_hash), timeouts.command)
+            wait_for_log_match(
+                v3,
+                _recorded(child_hash, "InvalidRejectedDeploy|InvalidTransaction"),
+                timeouts.command,
+            )
             stake[VALIDATOR2_ID.public_hex] = 0
             _assert_slashed_once_everywhere(
                 client,
@@ -1086,6 +1096,7 @@ def test_equivocation_is_slashed_network_wide(provider, timeouts) -> None:
                 start,
                 timeouts,
             )
+            _assert_never_finalized([v3], child_hash)
             _assert_validators_live([(v3, VALIDATOR3_ID), (v4, VALIDATOR4_ID)], running, timeouts)
 
             running = [v4, ro, shard.boot]

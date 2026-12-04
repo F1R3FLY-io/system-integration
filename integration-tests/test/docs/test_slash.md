@@ -36,7 +36,7 @@ Then: the chain keeps finalizing, no forged block and no slash finalizes, finali
 ### `test_equivocation_is_slashed_network_wide`
 
 1. v1 moves on, then signs a sibling of its previous block and goes quiet; only v2 receives the sibling (`IgnorableEquivocation`).
-2. v2 signs a sibling of its latest block and goes quiet; v3 first receives a block built on v2's sibling and holds it until the sibling arrives (v3 asks the test's P2P client for the sibling and does not start to validate the block), then receives the sibling (`AdmissibleEquivocation`) and only then validates the held block.
+2. v2 signs a sibling of its latest block and goes quiet; v3 first receives a block built on v2's sibling and holds it until the sibling arrives (v3 asks the test's P2P client for the sibling and does not start to validate the block), then receives the sibling (`AdmissibleEquivocation`) and only then validates the held block. The held block copies the sibling's state hashes and rejected deploys, so v3 records it as invalid (`InvalidRejectedDeploy` or `InvalidTransaction`, whichever check fails first) and never finalizes it. The test allows `InvalidTransaction` and `ComputedPreStateMismatch` in the log scan for this reason.
 3. v3's next block slashes v1 again; v4 and the observer reject it (`UnauthorizedSlashDeploy`, v1 has no stake left) and it never finalizes. v3 then stays silent; v4 holds the stake that keeps finalizing.
 
 After each slash: it finalizes on every running node; finalized stake and the committee agree everywhere; every honest validator still gets blocks finalized. Honest proposers that see the evidence first may each slash in parallel blocks, and the merge keeps one; no block may slash again on top of a block that already did.
