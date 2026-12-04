@@ -76,8 +76,12 @@ write_files:
       done
 
       log "=== Apply all package updates, security updates included ==="
+      # NEEDRESTART_SUSPEND: needrestart must not restart services here. A
+      # restart of cloud-final.service started a second cloud-init run, whose
+      # apt process held the apt lock when the Docker step ran (arm64 bake,
+      # 2026-12-04). The VM shuts down after the bake, so no restart is needed.
       apt-get update -qq
-      DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -y -qq \
+      DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -y -qq \
         -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade
 
       log "=== Install Docker CE ==="

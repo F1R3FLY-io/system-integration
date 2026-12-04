@@ -187,7 +187,7 @@ The golden image masks `apt-daily.timer`, `apt-daily-upgrade.timer`, `apt-daily.
 
 The reason: an automatic upgrade can make systemd re-execute during a job. runc then cannot start a container ("Message recipient disconnected from message bus without replying"). This occurred in f1r3node-rust CI run 47391951628, about 12 minutes after the runner booted.
 
-Thus the runners get security updates only from a re-bake. Each bake runs `apt-get full-upgrade` before it installs Docker, so a new image has all the updates that were published on the day of the bake, kernel updates included. Re-bake both images at least monthly, and also when Ubuntu publishes a security notice for `systemd`, `docker-ce`, `containerd.io`, `runc` or the kernel.
+Thus the runners get security updates only from a re-bake. Each bake runs `apt-get full-upgrade` before it installs Docker, so a new image has all the updates that were published on the day of the bake, kernel updates included. needrestart does not restart services during the bake (`NEEDRESTART_SUSPEND=1`). Before `bake-image.sh` sends its SOFTSTOP at 15 minutes, it reads the console history of the golden VM. If the line `Golden bootstrap complete` is not there, the bake fails and makes no image. Re-bake both images at least monthly, and also when Ubuntu publishes a security notice for `systemd`, `docker-ce`, `containerd.io`, `runc` or the kernel.
 
 ### User-data size
 
