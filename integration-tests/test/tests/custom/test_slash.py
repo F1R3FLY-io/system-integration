@@ -16,6 +16,7 @@ committee are identical everywhere, and the chain keeps finalizing.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import sys
 import time
@@ -48,6 +49,7 @@ from ...infra.assertions import (
 )
 from ...infra.config import ShardConfig
 from ...infra.keys import VALIDATOR1_ID, VALIDATOR2_ID, VALIDATOR3_ID, VALIDATOR4_ID
+from ...infra.log_events import FORBIDDEN_PATTERNS
 from ...infra.metrics import metric_value
 from ...infra.node import Node
 from ...infra.p2p_client import (
@@ -376,6 +378,37 @@ def _inject_counted(
             interval=timeouts.poll_interval,
             description=f"{node.name} {what}",
         )
+
+
+def _pre_state_mismatch(pre_state: bytes) -> re.Pattern:
+    """The line a node logs when the pre-state it computed for a block is not
+    the block's ``pre_state``. The node logs it before the verdict."""
+    return re.compile(
+        rf"Computed pre-state hash \S+ does not equal block's pre-state hash "
+        rf"{pre_state.hex()[:10]}\.\.\."
+    )
+
+
+def _assert_rejections_only_of(
+    nodes: Sequence[Node], judge: Node, block_hash: bytes, pre_state: bytes
+) -> None:
+    """The test allows ``InvalidTransaction`` and ``ComputedPreStateMismatch``
+    in the log scan for one forged block. Every such line must be on
+    ``judge`` and name that block or its forged pre-state."""
+    invalid = FORBIDDEN_PATTERNS["InvalidTransaction"]
+    mismatch = FORBIDDEN_PATTERNS["ComputedPreStateMismatch"]
+    names = (block_hash.hex()[:10], pre_state.hex()[:10])
+    other = []
+    for node in nodes:
+        for line in node.iter_log_lines():
+            if not (invalid.search(line) or mismatch.search(line)):
+                continue
+            if node is not judge or not any(name in line for name in names):
+                other.append(f"{node.name}: {line[:250]}")
+    assert not other, (
+        f"InvalidTransaction or a pre-state mismatch other than the rejection of "
+        f"{names[0]} on {judge.name}: {other[:5]}"
+    )
 
 
 def _assert_never_finalized(nodes: Sequence[Node], block_hash: bytes) -> None:
@@ -1021,10 +1054,9 @@ def test_equivocation_is_slashed_network_wide(provider, timeouts) -> None:
        only v2 receives the sibling.
     2. v2 signs a sibling of its latest block and goes quiet; v3 first
        receives a block built on the sibling, asks for the sibling as a
-       dependency, then receives it. The block copies the sibling's state
-       hashes and rejected deploys, so v3 records it as invalid, for
-       ``InvalidRejectedDeploy`` or ``InvalidTransaction``, and never
-       finalizes it.
+       dependency, then receives it. The block claims a pre-state that no
+       merge makes, so v3 logs a pre-state mismatch for it, records it as
+       ``InvalidTransaction``, and no node finalizes it.
     3. v3's next block slashes v1 again; v4 and the observer reject it, since
        v1 has no stake left, and v3 stays silent.
 
@@ -1067,6 +1099,8 @@ def test_equivocation_is_slashed_network_wide(provider, timeouts) -> None:
                 client, paused, v2, VALIDATOR2_ID, ro, running, timeouts
             )
             child = _next_block(sibling2, VALIDATOR2_ID)
+            forged_pre_state = os.urandom(32)
+            child.body.state.preStateHash = forged_pre_state
             child_hash = _seal(child, VALIDATOR2_ID)
             _inject_held(client, child, [v3], sibling2.blockHash, timeouts)
             _assert_never_processed([v3], child_hash)
@@ -1080,11 +1114,8 @@ def test_equivocation_is_slashed_network_wide(provider, timeouts) -> None:
             # Only the test sent the child, so v3 validates it now only if it
             # held the child until the sibling arrived.
             wait_for_log_match(v3, _processing(child_hash), timeouts.command)
-            wait_for_log_match(
-                v3,
-                _recorded(child_hash, "InvalidRejectedDeploy|InvalidTransaction"),
-                timeouts.command,
-            )
+            wait_for_log_match(v3, _pre_state_mismatch(forged_pre_state), timeouts.command)
+            wait_for_log_match(v3, _recorded(child_hash, "InvalidTransaction"), timeouts.command)
             stake[VALIDATOR2_ID.public_hex] = 0
             _assert_slashed_once_everywhere(
                 client,
@@ -1096,7 +1127,7 @@ def test_equivocation_is_slashed_network_wide(provider, timeouts) -> None:
                 start,
                 timeouts,
             )
-            _assert_never_finalized([v3], child_hash)
+            _assert_never_finalized(running, child_hash)
             _assert_validators_live([(v3, VALIDATOR3_ID), (v4, VALIDATOR4_ID)], running, timeouts)
 
             running = [v4, ro, shard.boot]
@@ -1120,6 +1151,7 @@ def test_equivocation_is_slashed_network_wide(provider, timeouts) -> None:
             _assert_never_finalized(running, again_hash)
             _await_finalized_stake(ro, stake, timeouts, "unchanged by the second slash")
             _assert_validators_live([(v4, VALIDATOR4_ID)], running, timeouts)
+            _assert_rejections_only_of(shard.all_nodes, v3, child_hash, forged_pre_state)
         finally:
             paused.resume_all()
 
