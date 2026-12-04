@@ -417,6 +417,9 @@ def _docker_run(run_args: List[str], settle: float = 1.0) -> subprocess.Complete
     )
 
 
+_LOG_READ_BACKOFF = (0.2, 0.4, 0.8, 1.6, 2.0)
+
+
 class DockerNodeHandle:
     """Handle to a Docker container created by DockerProvider."""
 
@@ -515,7 +518,8 @@ class DockerNodeHandle:
         the file sink opened. After a file-logging node exits, copy its files
         and append stdout/stderr so panic output remains visible.
         """
-        for _ in range(3):
+        for pause in (0, *_LOG_READ_BACKOFF):
+            time.sleep(pause)
             files = self._log_files_newest_first()
             if files:
                 self._file_logs_seen = True
