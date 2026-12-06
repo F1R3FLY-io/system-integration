@@ -63,6 +63,7 @@ from ...infra.providers.docker import DockerProvider
 from ...infra.shard import Shard
 from ...infra.slashing import (
     assert_reissues_allowed,
+    block_dependencies,
     classify_reissues,
     epoch_boundaries,
     merge_rejections,
@@ -1176,6 +1177,29 @@ def _child_by(client: NodeClient, node: Node, identity, parent: bytes) -> Option
     return None
 
 
+def _give_missing(client: NodeClient, node: Node, blocks: Sequence[BlockMessage], timeouts):
+    """Send ``node`` each of ``blocks`` that it does not hold, in the given
+    order, and wait until it holds each one. A block that a node proposed
+    just before the test paused it can reach some nodes and not others. A
+    node that lacks it cannot get it while every node that holds it is
+    paused."""
+    for block in blocks:
+        block_hash = block.blockHash.hex()
+        try:
+            node.get_block(block_hash)
+            continue
+        except Exception:
+            pass
+        client.send_block(block, node)
+        try:
+            wait_for_block_visible(node, block_hash, timeouts.finalization)
+        except TimeoutError as exc:
+            raise AssertionError(
+                f"setup: {node.name} did not accept block {block_hash[:10]}... "
+                f"(number {block.body.state.blockNumber}), a dependency of the twin: {exc}"
+            ) from exc
+
+
 @pytest.mark.timeout(2400)
 @pytest.mark.allow_forbidden_patterns("RecordingInvalidBlock")
 def test_twins_are_judged_alike_whichever_arrives_first(provider, timeouts) -> None:
@@ -1207,8 +1231,10 @@ def test_twins_are_judged_alike_whichever_arrives_first(provider, timeouts) -> N
             ),
             cli_options={"--heartbeat-disabled": "", **_EPOCH_LENGTH},
         )
-        lfb = ro.last_finalized_block().blockInfo.blockHash
-        wait_for_block_visible(double, lfb, timeouts.finalization * 3)
+        lfb_info = ro.last_finalized_block().blockInfo
+        lfb = lfb_info.blockHash
+        for node in (double, v4):
+            wait_for_block_visible(node, lfb, timeouts.finalization * 3)
         equivocation = "IgnorableEquivocation|AdmissibleEquivocation"
         paused = _Paused()
         try:
@@ -1219,10 +1245,16 @@ def test_twins_are_judged_alike_whichever_arrives_first(provider, timeouts) -> N
             paused.resume(double)
             double.deploy_string(_HELLO, VALIDATOR1_ID.private_key())
             twin = _fetch(client, double.propose(), double)
+            twin_deps = block_dependencies(
+                lambda h: _fetch(client, h, double), twin, lfb_info.blockNumber
+            )
             paused.pause(double)
             assert twin.seqNum == proposed.seqNum, (
                 f"v1's second node proposed at sequence number {twin.seqNum}, not "
                 f"{proposed.seqNum}: it held v1's block before proposing"
+            )
+            assert proposed.blockHash not in {d.blockHash for d in twin_deps}, (
+                "the twin cites v1's proposed block, so v4 cannot receive the twin first"
             )
 
             paused.resume(v2, v3)
@@ -1240,6 +1272,7 @@ def test_twins_are_judged_alike_whichever_arrives_first(provider, timeouts) -> N
 
             paused.pause(v2, v3)
             paused.resume(v4)
+            _give_missing(client, v4, twin_deps, timeouts)
             client.send_block(twin, v4)
             wait_for_block_visible(v4, twin.blockHash.hex(), timeouts.finalization)
             paused.resume(v2, v3, ro, boot)

@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from typing import (
+    Any,
+    Callable,
     Collection,
     Dict,
     FrozenSet,
@@ -170,6 +172,31 @@ def record_pre_state_stakes(
     for block_hash, ancestors in reissues:
         if ancestors and not isinstance(stakes.get(block_hash), int):
             stakes[block_hash] = pre_state_stake(client, offender_hex, block_hash)
+
+
+def block_dependencies(fetch: Callable[[str], Any], root: Any, floor: int) -> List[Any]:
+    """The blocks that ``root`` cites as a parent or a justification, and the
+    blocks that those blocks cite, above block number ``floor``, in ascending
+    block-number order. ``fetch`` returns the block for a hex hash. A node
+    that holds every block at or below ``floor`` and every returned block
+    holds all the dependencies of ``root``."""
+    found: Dict[str, Any] = {}
+    seen = set()
+    frontier = [root]
+    while frontier:
+        block = frontier.pop()
+        cited = list(block.header.parentsHashList)
+        cited += [j.latestBlockHash for j in block.justifications]
+        for raw in cited:
+            block_hash = raw.hex()
+            if not block_hash or block_hash in seen:
+                continue
+            seen.add(block_hash)
+            dependency = fetch(block_hash)
+            if dependency.body.state.blockNumber > floor:
+                found[block_hash] = dependency
+                frontier.append(dependency)
+    return sorted(found.values(), key=lambda b: b.body.state.blockNumber)
 
 
 def rejected_slashes(rejections: Iterable[MergeRejection]) -> FrozenSet[str]:

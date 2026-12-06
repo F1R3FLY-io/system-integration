@@ -2,6 +2,7 @@
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,6 +12,7 @@ sys.path.insert(0, str(REPO_ROOT / "integration-tests"))
 from test.infra.slashing import (  # noqa: E402
     MergeRejection,
     assert_reissues_allowed,
+    block_dependencies,
     classify_reissues,
     epoch_boundaries,
     merge_rejections,
@@ -373,3 +375,69 @@ def test_the_summary_does_not_say_that_an_unlogged_slash_took_effect():
     summary = classify_reissues([(FIRST_SLASH, ()), (REISSUE, (FIRST_SLASH,))], {}, []).summary()
     assert "with no rejection logged ['40f379314e']" in summary
     assert "took effect" not in summary
+
+
+def _block(name: str, number: int, parents=(), justified=()):
+    return SimpleNamespace(
+        blockHash=name.encode(),
+        header=SimpleNamespace(parentsHashList=[p.encode() for p in parents]),
+        justifications=[SimpleNamespace(latestBlockHash=j.encode()) for j in justified],
+        body=SimpleNamespace(state=SimpleNamespace(blockNumber=number)),
+    )
+
+
+def _dag(*blocks):
+    by_hex = {b.blockHash.hex(): b for b in blocks}
+    fetched = []
+
+    def fetch(block_hash):
+        fetched.append(block_hash)
+        return by_hex[block_hash]
+
+    return by_hex, fetch, fetched
+
+
+def _names(blocks):
+    return [b.blockHash.decode() for b in blocks]
+
+
+def test_block_dependencies_are_the_cited_blocks_above_the_floor_in_order():
+    lfb = _block("lfb", 2, parents=["old"])
+    heartbeat = _block("hb3", 3, parents=["lfb"], justified=["lfb"])
+    v1_prev = _block("v1p", 3, parents=["lfb"])
+    twin = _block("twin", 4, parents=["hb3"], justified=["hb3", "v1p", "lfb"])
+    _, fetch, _ = _dag(lfb, heartbeat, v1_prev, twin)
+
+    deps = block_dependencies(fetch, twin, floor=2)
+
+    assert sorted(_names(deps)) == ["hb3", "v1p"]
+    assert [b.body.state.blockNumber for b in deps] == [3, 3]
+
+
+def test_block_dependencies_follow_a_missing_chain_and_put_older_blocks_first():
+    lfb = _block("lfb", 2)
+    b3 = _block("b3", 3, parents=["lfb"])
+    b4 = _block("b4", 4, parents=["b3"])
+    twin = _block("twin", 5, parents=["b4"])
+    _, fetch, _ = _dag(lfb, b3, b4, twin)
+
+    assert _names(block_dependencies(fetch, twin, floor=2)) == ["b3", "b4"]
+
+
+def test_block_dependencies_fetch_each_block_once_and_stop_at_the_floor():
+    old = _block("old", 1)
+    lfb = _block("lfb", 2, parents=["old"])
+    b3 = _block("b3", 3, parents=["lfb"], justified=["lfb"])
+    twin = _block("twin", 4, parents=["b3", "lfb"], justified=["b3", "lfb"])
+    _, fetch, fetched = _dag(old, lfb, b3, twin)
+
+    assert _names(block_dependencies(fetch, twin, floor=2)) == ["b3"]
+    assert sorted(fetched) == sorted([b"b3".hex(), b"lfb".hex()])
+
+
+def test_block_dependencies_skip_empty_hashes():
+    twin = _block("twin", 4, justified=[""])
+    _, fetch, fetched = _dag(twin)
+
+    assert block_dependencies(fetch, twin, floor=2) == []
+    assert fetched == []
