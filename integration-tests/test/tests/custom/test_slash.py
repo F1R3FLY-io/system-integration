@@ -63,10 +63,12 @@ from ...infra.providers.docker import DockerProvider
 from ...infra.shard import Shard
 from ...infra.slashing import (
     assert_reissues_allowed,
+    block_dependencies,
     classify_reissues,
     epoch_boundaries,
     merge_rejections,
     moved_once,
+    read_limit,
     record_pre_state_stakes,
     rejected_slashes,
     zero_stake_members,
@@ -1176,6 +1178,83 @@ def _child_by(client: NodeClient, node: Node, identity, parent: bytes) -> Option
     return None
 
 
+_DEPENDENCY_DEPTH = 5
+
+
+def _holds(node: Node, block_hash: str) -> bool:
+    try:
+        node.get_block(block_hash)
+        return True
+    except Exception:
+        return False
+
+
+def _read_dependencies(client: NodeClient, node: Node, block: BlockMessage, lfb: str, floor: int):
+    """The blocks that ``block`` depends on, read from ``node`` while it
+    runs, keyed by hex hash, with the last finalized block ``lfb``. The read
+    stops at ``lfb`` and below block number ``floor``."""
+    blocks: Dict[str, BlockMessage] = {}
+
+    def read(block_hash: str) -> BlockMessage:
+        if block_hash not in blocks:
+            blocks[block_hash] = _fetch(client, block_hash, node)
+        return blocks[block_hash]
+
+    read(lfb)
+    block_dependencies(read, block, read_limit(read, lfb, floor))
+    return blocks
+
+
+def _give_missing(
+    client: NodeClient,
+    node: Node,
+    block: BlockMessage,
+    known: Dict[str, BlockMessage],
+    timeouts,
+) -> None:
+    """Send ``node`` each block that ``block`` depends on and ``node`` does
+    not hold, each after the blocks that it cites, and wait until ``node``
+    holds each one. ``known`` holds the blocks that the test read before it
+    paused their proposers. A block that a node proposed just before the
+    test paused it can reach some nodes and not others. A node that lacks it
+    cannot get it while every node that holds it is paused."""
+
+    def node_holds(block_hash: str) -> bool:
+        if _holds(node, block_hash):
+            return True
+        if block_hash in known:
+            return False
+        try:
+            poll_until(
+                predicate=lambda: _holds(node, block_hash) or None,
+                timeout=timeouts.command,
+                interval=timeouts.poll_interval,
+                description=f"block {block_hash[:10]}... visible on {node.name}",
+            )
+            return True
+        except TimeoutError:
+            return False
+
+    def known_block(block_hash: str) -> BlockMessage:
+        assert block_hash in known, (
+            f"setup: {node.name} lacks block {block_hash[:10]}..., a dependency of "
+            f"{block.blockHash.hex()[:10]}..., and the test did not read it before the pause"
+        )
+        return known[block_hash]
+
+    for dependency in block_dependencies(known_block, block, node_holds):
+        block_hash = dependency.blockHash.hex()
+        client.send_block(dependency, node)
+        try:
+            wait_for_block_visible(node, block_hash, timeouts.finalization)
+        except TimeoutError as exc:
+            raise AssertionError(
+                f"setup: {node.name} did not accept block {block_hash[:10]}... "
+                f"(number {dependency.body.state.blockNumber}), a dependency of "
+                f"{block.blockHash.hex()[:10]}...: {exc}"
+            ) from exc
+
+
 @pytest.mark.timeout(2400)
 @pytest.mark.allow_forbidden_patterns("RecordingInvalidBlock")
 def test_twins_are_judged_alike_whichever_arrives_first(provider, timeouts) -> None:
@@ -1207,26 +1286,35 @@ def test_twins_are_judged_alike_whichever_arrives_first(provider, timeouts) -> N
             ),
             cli_options={"--heartbeat-disabled": "", **_EPOCH_LENGTH},
         )
-        lfb = ro.last_finalized_block().blockInfo.blockHash
-        wait_for_block_visible(double, lfb, timeouts.finalization * 3)
+        lfb_info = ro.last_finalized_block().blockInfo
+        lfb = lfb_info.blockHash
+        floor = lfb_info.blockNumber - _DEPENDENCY_DEPTH
+        for node in (double, v2, v3, v4):
+            wait_for_block_visible(node, lfb, timeouts.finalization * 3)
         equivocation = "IgnorableEquivocation|AdmissibleEquivocation"
         paused = _Paused()
         try:
             paused.pause(double, v2, v3, v4, ro, boot)
             v1.deploy_string(_HELLO, VALIDATOR1_ID.private_key())
             proposed = _fetch(client, v1.propose(), v1)
+            proposed_deps = _read_dependencies(client, v1, proposed, lfb, floor)
             paused.pause(v1)
             paused.resume(double)
             double.deploy_string(_HELLO, VALIDATOR1_ID.private_key())
             twin = _fetch(client, double.propose(), double)
+            twin_deps = _read_dependencies(client, double, twin, lfb, floor)
             paused.pause(double)
             assert twin.seqNum == proposed.seqNum, (
                 f"v1's second node proposed at sequence number {twin.seqNum}, not "
                 f"{proposed.seqNum}: it held v1's block before proposing"
             )
+            assert proposed.blockHash.hex() not in twin_deps, (
+                "the twin cites v1's proposed block, so v4 cannot receive the twin first"
+            )
 
             paused.resume(v2, v3)
             for node in (v2, v3):
+                _give_missing(client, node, proposed, proposed_deps, timeouts)
                 client.send_block(proposed, node)
             for node in (v2, v3):
                 wait_for_block_visible(node, proposed.blockHash.hex(), timeouts.finalization)
@@ -1236,10 +1324,12 @@ def test_twins_are_judged_alike_whichever_arrives_first(provider, timeouts) -> N
                 interval=timeouts.poll_interval,
                 description="v2's block built on v1's proposed block",
             )
+            _give_missing(client, v3, twin, twin_deps, timeouts)
             _inject(client, twin, [v3], _recorded(twin.blockHash, equivocation), timeouts)
 
             paused.pause(v2, v3)
             paused.resume(v4)
+            _give_missing(client, v4, twin, twin_deps, timeouts)
             client.send_block(twin, v4)
             wait_for_block_visible(v4, twin.blockHash.hex(), timeouts.finalization)
             paused.resume(v2, v3, ro, boot)

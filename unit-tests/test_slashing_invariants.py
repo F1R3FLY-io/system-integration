@@ -2,6 +2,7 @@
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,11 +12,13 @@ sys.path.insert(0, str(REPO_ROOT / "integration-tests"))
 from test.infra.slashing import (  # noqa: E402
     MergeRejection,
     assert_reissues_allowed,
+    block_dependencies,
     classify_reissues,
     epoch_boundaries,
     merge_rejections,
     moved_once,
     pre_state_stake,
+    read_limit,
     record_pre_state_stakes,
     rejected_slashes,
     zero_stake_members,
@@ -373,3 +376,123 @@ def test_the_summary_does_not_say_that_an_unlogged_slash_took_effect():
     summary = classify_reissues([(FIRST_SLASH, ()), (REISSUE, (FIRST_SLASH,))], {}, []).summary()
     assert "with no rejection logged ['40f379314e']" in summary
     assert "took effect" not in summary
+
+
+def _block(name: str, number: int, parents=(), justified=()):
+    return SimpleNamespace(
+        blockHash=name.encode(),
+        header=SimpleNamespace(parentsHashList=[p.encode() for p in parents]),
+        justifications=[SimpleNamespace(latestBlockHash=j.encode()) for j in justified],
+        body=SimpleNamespace(state=SimpleNamespace(blockNumber=number)),
+    )
+
+
+def _dag(*blocks):
+    by_hex = {b.blockHash.hex(): b for b in blocks}
+    fetched = []
+
+    def fetch(block_hash):
+        fetched.append(block_hash)
+        return by_hex[block_hash]
+
+    return by_hex, fetch, fetched
+
+
+def _names(blocks):
+    return [b.blockHash.decode() for b in blocks]
+
+
+def _cited_first(blocks):
+    position = {b.blockHash: i for i, b in enumerate(blocks)}
+    for block in blocks:
+        cited = list(block.header.parentsHashList)
+        cited += [j.latestBlockHash for j in block.justifications]
+        for raw in cited:
+            if raw in position:
+                assert position[raw] < position[block.blockHash], (
+                    f"{block.blockHash!r} comes before {raw!r}, which it cites"
+                )
+
+
+def test_block_dependencies_stop_at_held_blocks_by_hash():
+    lfb = _block("lfb", 2, parents=["old"])
+    sibling = _block("sib2", 2, parents=["old"])
+    heartbeat = _block("hb3", 3, parents=["lfb"], justified=["sib2"])
+    twin = _block("twin", 4, parents=["hb3"], justified=["hb3", "lfb"])
+    _, fetch, _ = _dag(lfb, sibling, heartbeat, twin)
+    held = {b"lfb".hex(), b"old".hex()}
+
+    deps = block_dependencies(fetch, twin, held.__contains__)
+
+    assert _names(deps) == ["sib2", "hb3"]
+
+
+def test_block_dependencies_put_a_same_height_justification_first():
+    a3 = _block("a3", 3, parents=["lfb"])
+    b3 = _block("b3", 3, parents=["lfb"], justified=["a3"])
+    twin = _block("twin", 4, parents=["b3"], justified=["b3", "a3"])
+    _, fetch, _ = _dag(a3, b3, twin)
+
+    deps = block_dependencies(fetch, twin, {b"lfb".hex()}.__contains__)
+
+    assert sorted(_names(deps)) == ["a3", "b3"]
+    _cited_first(deps)
+
+
+def test_block_dependencies_follow_a_missing_chain_oldest_first():
+    b3 = _block("b3", 3, parents=["lfb"])
+    b4 = _block("b4", 4, parents=["b3"])
+    twin = _block("twin", 5, parents=["b4"])
+    _, fetch, _ = _dag(b3, b4, twin)
+
+    assert _names(block_dependencies(fetch, twin, {b"lfb".hex()}.__contains__)) == ["b3", "b4"]
+
+
+def test_block_dependencies_read_each_block_once_and_never_a_held_block():
+    b3 = _block("b3", 3, parents=["lfb"], justified=["lfb"])
+    c3 = _block("c3", 3, parents=["lfb"], justified=["b3"])
+    twin = _block("twin", 4, parents=["b3", "c3", "lfb"], justified=["b3", "c3", "lfb"])
+    _, fetch, fetched = _dag(b3, c3, twin)
+
+    deps = block_dependencies(fetch, twin, {b"lfb".hex()}.__contains__)
+
+    _cited_first(deps)
+    assert sorted(fetched) == sorted([b"b3".hex(), b"c3".hex()])
+
+
+def test_block_dependencies_skip_empty_hashes():
+    twin = _block("twin", 4, justified=[""])
+    _, fetch, fetched = _dag(twin)
+
+    assert block_dependencies(fetch, twin, lambda h: False) == []
+    assert fetched == []
+
+
+def test_the_read_limit_stops_at_the_lfb_without_a_read():
+    _, fetch, fetched = _dag(_block("lfb", 2))
+    stop = read_limit(fetch, b"lfb".hex(), floor=0)
+
+    assert stop(b"lfb".hex())
+    assert fetched == []
+
+
+def test_the_read_limit_stops_only_below_the_floor():
+    _, fetch, _ = _dag(_block("b0", 0), _block("b1", 1), _block("b2", 2))
+    stop = read_limit(fetch, b"lfb".hex(), floor=1)
+
+    assert stop(b"b0".hex())
+    assert not stop(b"b1".hex())
+    assert not stop(b"b2".hex())
+
+
+def test_the_read_limit_reads_a_sibling_of_the_lfb():
+    lfb = _block("lfb", 7, parents=["b6"])
+    sibling = _block("sib7", 7, parents=["b6"])
+    hb = _block("hb8", 8, parents=["lfb"], justified=["sib7"])
+    twin = _block("twin", 9, parents=["hb8"], justified=["lfb"])
+    b6 = _block("b6", 6)
+    _, fetch, _ = _dag(lfb, sibling, hb, twin, b6)
+
+    deps = block_dependencies(fetch, twin, read_limit(fetch, b"lfb".hex(), floor=2))
+
+    assert _names(deps) == ["b6", "sib7", "hb8"]

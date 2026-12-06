@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from typing import (
+    Any,
+    Callable,
     Collection,
     Dict,
     FrozenSet,
@@ -170,6 +172,43 @@ def record_pre_state_stakes(
     for block_hash, ancestors in reissues:
         if ancestors and not isinstance(stakes.get(block_hash), int):
             stakes[block_hash] = pre_state_stake(client, offender_hex, block_hash)
+
+
+def block_dependencies(
+    fetch: Callable[[str], Any], root: Any, holds: Callable[[str], bool]
+) -> List[Any]:
+    """The blocks that ``root`` depends on through its parents and its
+    justifications, and through theirs, that ``holds`` does not accept, each
+    after every block that it cites. ``fetch`` returns the block for a hex
+    hash. ``holds`` takes a hex hash; the walk does not go past a block that
+    ``holds`` accepts. Each block is read at most once."""
+    ordered: List[Any] = []
+    seen = set()
+
+    def visit(block: Any) -> None:
+        cited = list(block.header.parentsHashList)
+        cited += [j.latestBlockHash for j in block.justifications]
+        for raw in cited:
+            block_hash = raw.hex()
+            if not block_hash or block_hash in seen:
+                continue
+            seen.add(block_hash)
+            if holds(block_hash):
+                continue
+            dependency = fetch(block_hash)
+            visit(dependency)
+            ordered.append(dependency)
+
+    visit(root)
+    return ordered
+
+
+def read_limit(read: Callable[[str], Any], lfb: str, floor: int) -> Callable[[str], bool]:
+    """A ``holds`` check for ``block_dependencies`` that limits a read from a
+    node: the walk stops at the last finalized block ``lfb``, which every
+    node holds, and at blocks below block number ``floor``. ``read``
+    returns the block for a hex hash."""
+    return lambda block_hash: block_hash == lfb or read(block_hash).body.state.blockNumber < floor
 
 
 def rejected_slashes(rejections: Iterable[MergeRejection]) -> FrozenSet[str]:
