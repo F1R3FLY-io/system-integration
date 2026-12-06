@@ -18,6 +18,7 @@ from test.infra.slashing import (  # noqa: E402
     merge_rejections,
     moved_once,
     pre_state_stake,
+    read_limit,
     record_pre_state_stakes,
     rejected_slashes,
     zero_stake_members,
@@ -465,3 +466,33 @@ def test_block_dependencies_skip_empty_hashes():
 
     assert block_dependencies(fetch, twin, lambda h: False) == []
     assert fetched == []
+
+
+def test_the_read_limit_stops_at_the_lfb_without_a_read():
+    _, fetch, fetched = _dag(_block("lfb", 2))
+    stop = read_limit(fetch, b"lfb".hex(), floor=0)
+
+    assert stop(b"lfb".hex())
+    assert fetched == []
+
+
+def test_the_read_limit_stops_only_below_the_floor():
+    _, fetch, _ = _dag(_block("b0", 0), _block("b1", 1), _block("b2", 2))
+    stop = read_limit(fetch, b"lfb".hex(), floor=1)
+
+    assert stop(b"b0".hex())
+    assert not stop(b"b1".hex())
+    assert not stop(b"b2".hex())
+
+
+def test_the_read_limit_reads_a_sibling_of_the_lfb():
+    lfb = _block("lfb", 7, parents=["b6"])
+    sibling = _block("sib7", 7, parents=["b6"])
+    hb = _block("hb8", 8, parents=["lfb"], justified=["sib7"])
+    twin = _block("twin", 9, parents=["hb8"], justified=["lfb"])
+    b6 = _block("b6", 6)
+    _, fetch, _ = _dag(lfb, sibling, hb, twin, b6)
+
+    deps = block_dependencies(fetch, twin, read_limit(fetch, b"lfb".hex(), floor=2))
+
+    assert _names(deps) == ["b6", "sib7", "hb8"]

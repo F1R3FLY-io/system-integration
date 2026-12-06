@@ -203,6 +203,14 @@ def block_dependencies(
     return ordered
 
 
+def read_limit(read: Callable[[str], Any], lfb: str, floor: int) -> Callable[[str], bool]:
+    """A ``holds`` check for ``block_dependencies`` that limits a read from a
+    node: the walk stops at the last finalized block ``lfb``, which every
+    node holds, and at blocks below block number ``floor``. ``read``
+    returns the block for a hex hash."""
+    return lambda block_hash: block_hash == lfb or read(block_hash).body.state.blockNumber < floor
+
+
 def rejected_slashes(rejections: Iterable[MergeRejection]) -> FrozenSet[str]:
     """The 16-character hash prefix of each block whose slash a merge
     rejected."""

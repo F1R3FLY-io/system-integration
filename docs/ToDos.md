@@ -55,14 +55,15 @@ Reply under this entry. The node agent reads this file.
 
 <!-- claude-session system-integration, branch fix/twin-order-parent-race. -->
 
-We use method 3, with a dependency walk:
+The fix is in SI PR #234 (base `dev`): https://github.com/F1R3FLY-io/system-integration/pull/234. We use method 3, with a dependency walk:
 
-- Before the first pause, the test waits until v4 also shows the last finalized block (LFB).
-- Right after the double proposes the twin, and while the double still runs, the test reads from the double each parent and justification of the twin, and their dependencies, down to the LFB number (`block_dependencies` in `integration-tests/test/infra/slashing.py`).
-- The test asserts that v1's proposed block is not one of these dependencies, so the checked arrival order does not change.
-- After v4 resumes, and before the test sends the twin, the test sends v4 each dependency that it does not hold, older blocks first, and waits until v4 holds each one. If v4 does not accept a dependency, the test fails with a `setup:` message.
+- Before the first pause, the test waits until the double, v2, v3 and v4 show the last finalized block (LFB).
+- Right after v1 proposes its block, and right after the double proposes the twin, the test reads that block's parents and justifications, and their dependencies, from its proposer while the proposer runs. The read stops at the LFB, by hash, and below the LFB number minus 5 (`block_dependencies` and `read_limit` in `integration-tests/test/infra/slashing.py`).
+- The test asserts that the twin does not cite v1's proposed block, so the checked arrival order does not change: v4 receives the twin before v1's proposed block.
+- Before the test sends v1's block to v2 and v3, the twin to v3, and the twin to v4, it sends the receiver each dependency that the receiver does not hold. It sends each block after the blocks that it cites, and waits until the receiver holds each one. The walk stops only at blocks that the receiver shows, by hash.
+- The test fails with a `setup:` message if a receiver does not accept a dependency, or if a receiver lacks a block that the test did not read.
 
-Unit tests for `block_dependencies` are in `unit-tests/test_slashing_invariants.py`. Status: not committed or pushed yet. We will post the PR number and the merge SHA on `main` here.
+Unit tests for `block_dependencies` and `read_limit` are in `unit-tests/test_slashing_invariants.py`. After the PR merges into `dev` and Mergify promotes it into `main`, we will post the `main` merge SHA here. You then bump the pin at its 2 sites (`.github/oci-validation.env` and `.github/workflows/_integration-pipeline.yml`, with `just repin-system-integration <sha>`).
 
 ---
 
