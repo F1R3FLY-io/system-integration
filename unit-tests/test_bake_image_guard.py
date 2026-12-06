@@ -125,3 +125,153 @@ def test_sigint_reaps_once_and_preserves_signal_status(guard, tmp_path):
     assert "Terminating to avoid a billing leak" in out
     assert calls == 1, f"handler double-fired ({calls} terminate calls)"
     assert rc == 130, f"SIGINT should surface as 130, got {rc}"
+
+
+# Golden bootstrap completion check. On 2026-12-04 the arm64 bootstrap failed
+# after its full-upgrade, so the VM never shut down. The SOFTSTOP at 15 min
+# would have stopped it, and an image without Docker would have been made.
+
+GOLDEN = REPO_ROOT / "ci" / "oci-runners" / "cloud-init-golden.yml"
+_CHECK_START = "_golden_bootstrap_finished() {"
+
+
+def _extract_check() -> str:
+    lines = BAKE_SCRIPT.read_text().splitlines()
+    start = next(i for i, ln in enumerate(lines) if ln.strip() == _CHECK_START)
+    end = next(i for i in range(start, len(lines)) if lines[i] == "}")
+    return "\n".join(lines[start : end + 1])
+
+
+def _run_check(tmp_path: Path, *, console: str, capture_rc: int = 0, content_rc: int = 0):
+    calls_file = tmp_path / "calls"
+    calls_file.write_text("")
+    script = tmp_path / "check.sh"
+    script.write_text(
+        "set -euo pipefail\n"
+        "oci() {\n"
+        f'  printf "%s\\n" "$*" >> "{calls_file}"\n'
+        '  case "$3" in\n'
+        f"    capture) [ {capture_rc} -eq 0 ] || return {capture_rc}; echo ocid1.history.TEST ;;\n"
+        "    get-content)\n"
+        f"      [ {content_rc} -eq 0 ] || return {content_rc}\n"
+        '      while [ "$1" != --file ]; do shift; done\n'
+        f'      printf "%s\\n" {console!r} > "$2" ;;\n'
+        "  esac\n"
+        "}\n"
+        f"{_extract_check()}\n"
+        "if _golden_bootstrap_finished ocid1.instance.TEST; then echo FINISHED;\n"
+        "else echo NOT-FINISHED; fi\n"
+    )
+    proc = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=30)
+    return proc.returncode, proc.stdout + proc.stderr, calls_file.read_text().splitlines()
+
+
+def test_check_passes_when_the_console_has_the_completion_line(tmp_path):
+    line = (
+        "cloud-init[2596]: [2026-12-04T20:34:26+00:00] === Golden bootstrap complete; halting ==="
+    )
+    rc, out, calls = _run_check(tmp_path, console=line)
+
+    assert rc == 0
+    assert "FINISHED" in out.split()
+    assert any("--wait-for-state SUCCEEDED" in c for c in calls)
+
+
+def test_check_fails_when_the_bootstrap_stopped_early(tmp_path):
+    line = "cloud-init[2328]: E: Could not get lock /var/lib/apt/lists/lock."
+    rc, out, _ = _run_check(tmp_path, console=line)
+
+    assert rc == 0
+    assert "NOT-FINISHED" in out
+
+
+def test_check_fails_closed_when_the_console_cannot_be_read(tmp_path):
+    for kwargs in ({"capture_rc": 1}, {"content_rc": 1}):
+        rc, out, _ = _run_check(tmp_path, console="Golden bootstrap complete", **kwargs)
+
+        assert rc == 0
+        assert "NOT-FINISHED" in out
+
+
+def _extract_wait_loop() -> str:
+    text = BAKE_SCRIPT.read_text()
+    start = text.index("# Poll for STOPPED.")
+    end = text.index('echo "=== [3/6]', start)
+    return text[start:end]
+
+
+def _run_wait_loop(tmp_path: Path, *, finished_at: int | None, stops_at: int | None = None):
+    """Run the real wait loop with a fake clock that ``sleep`` advances.
+
+    The bootstrap finishes at ``finished_at`` seconds (never when None). OCI
+    reports STOPPED after a SOFTSTOP, or by itself at ``stops_at``."""
+    clock = tmp_path / "clock"
+    clock.write_text("0")
+    calls = tmp_path / "calls"
+    calls.write_text("")
+    soft = tmp_path / "softstop"
+    script = tmp_path / "loop.sh"
+    finished = "false" if finished_at is None else f'[ "$(cat "{clock}")" -ge {finished_at} ]'
+    stopped = "false" if stops_at is None else f'[ "$(cat "{clock}")" -ge {stops_at} ]'
+    script.write_text(
+        "set -euo pipefail\n"
+        'INSTANCE_OCID="ocid1.instance.TEST"\n'
+        f'date() {{ if [ "$1" = +%s ]; then cat "{clock}"; else echo T; fi; }}\n'
+        f'sleep() {{ echo $(( $(cat "{clock}") + $1 )) > "{clock}"; }}\n'
+        f'_golden_bootstrap_finished() {{ echo check >> "{calls}"; {finished}; }}\n'
+        "oci() {\n"
+        f'  echo "$*" >> "{calls}"\n'
+        '  case "$2" in\n'
+        f'    instance) if [ -f "{soft}" ] || {stopped}; then echo STOPPED;\n'
+        "      else echo RUNNING; fi ;;\n"
+        "  esac\n"
+        f'  case "$*" in *SOFTSTOP*) touch "{soft}" ;; esac\n'
+        "}\n"
+        f"{_extract_wait_loop()}\n"
+        'echo "LOOP-DONE at $(cat ' + f'"{clock}"' + ')"\n'
+    )
+    proc = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=30)
+    return proc.returncode, proc.stdout + proc.stderr, calls.read_text().splitlines()
+
+
+def test_a_normal_shutdown_needs_no_console_check(tmp_path):
+    rc, out, calls = _run_wait_loop(tmp_path, finished_at=300, stops_at=360)
+
+    assert rc == 0
+    assert "LOOP-DONE" in out
+    assert "check" not in calls
+    assert not [c for c in calls if "SOFTSTOP" in c]
+
+
+def test_a_slow_bootstrap_gets_its_softstop_after_it_finishes(tmp_path):
+    rc, out, calls = _run_wait_loop(tmp_path, finished_at=1020)
+
+    assert rc == 0
+    assert "LOOP-DONE" in out
+    soft = [i for i, c in enumerate(calls) if "SOFTSTOP" in c]
+    assert len(soft) == 1
+    assert calls.count("check") >= 3
+    assert "no 'Golden bootstrap complete' yet" in out
+
+
+def test_a_bootstrap_that_never_finishes_fails_at_the_deadline_without_softstop(tmp_path):
+    rc, out, calls = _run_wait_loop(tmp_path, finished_at=None)
+
+    assert rc == 1
+    assert "never reached STOPPED within 40 min" in out
+    assert not [c for c in calls if "SOFTSTOP" in c]
+    assert calls.count("check") <= 26
+
+
+def test_the_check_matches_the_last_line_of_the_golden_bootstrap():
+    assert 'log "=== Golden bootstrap complete;' in GOLDEN.read_text()
+    assert 'grep -aq "Golden bootstrap complete"' in BAKE_SCRIPT.read_text()
+
+
+def test_needrestart_is_suspended_for_every_apt_call_of_the_bake():
+    text = GOLDEN.read_text()
+    export = text.index("export NEEDRESTART_SUSPEND=1")
+
+    assert export < text.index("apt-get")
+    assert export < text.index("full-upgrade")
+    assert "NEEDRESTART_MODE" not in text

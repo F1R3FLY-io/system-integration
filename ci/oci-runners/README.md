@@ -179,4 +179,16 @@ The baked image freezes a snapshot of:
   ephemeral-port race that surfaces as `Address already in use` at
   rnode bind time under subprocess provider.
 
-The runner agent self-updates at registration if newer (no `--disableupdate` flag), so a stale baked agent is auto-recovered. But the **node test image** is frozen as baked — re-bake when the node image is bumped or every quarter.
+The runner agent self-updates at registration if newer (no `--disableupdate` flag), so a stale baked agent is auto-recovered. But the **node test image** is frozen as baked — re-bake when the node image is bumped, and at least monthly for security updates (see below).
+
+### Automatic package upgrades are off
+
+The golden image masks `apt-daily.timer`, `apt-daily-upgrade.timer`, `apt-daily.service`, `apt-daily-upgrade.service` and `unattended-upgrades.service`. It also sets `APT::Periodic::Update-Package-Lists` and `APT::Periodic::Unattended-Upgrade` to `"0"`. `cloud-init-runner.yml.tmpl` masks the same units before the runner registers, so that images baked before this change are also safe. If `apt-daily.service` or `apt-daily-upgrade.service` has already started, the runner waits for it to finish, for 900 seconds at most. These are oneshot units, so their state is `activating` while they run. The wait does not look at processes: `unattended-upgrades.service` keeps an idle shutdown helper (`unattended-upgrade-shutdown`) running on every boot.
+
+The reason: an automatic upgrade can make systemd re-execute during a job. runc then cannot start a container ("Message recipient disconnected from message bus without replying"). This occurred in f1r3node-rust CI run 47391951628, about 12 minutes after the runner booted.
+
+Thus the runners get security updates only from a re-bake. Each bake runs `apt-get full-upgrade` before it installs Docker, so a new image has all the updates that were published on the day of the bake, kernel updates included. needrestart does not restart services during the bake: the golden bootstrap exports `NEEDRESTART_SUSPEND=1` for all its apt calls. If OCI does not report the golden VM as STOPPED after 15 minutes, `bake-image.sh` reads the console history of the VM once a minute. It sends a SOFTSTOP only when the line `Golden bootstrap complete` is there. If the VM is not STOPPED after 40 minutes, the bake fails and makes no image. Re-bake both images at least monthly, and also when Ubuntu publishes a security notice for `systemd`, `docker-ce`, `containerd.io`, `runc` or the kernel.
+
+### User-data size
+
+OCI limits the instance metadata to 32,000 bytes. The base64 user data from `cloud-init-runner.yml.tmpl` and the SSH key must fit in this limit. `unit-tests/test_runner_auto_upgrades.py` renders the template with long values and checks the size. Keep new blocks in the template short.

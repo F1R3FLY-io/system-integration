@@ -51,6 +51,43 @@ write_files:
 
       log() { echo "[$(date -Iseconds)] $*"; }
 
+      # needrestart must not restart services during the bake. After the
+      # package upgrade, every later apt call would find services on replaced
+      # libraries. A restart of cloud-final.service started a second cloud-init
+      # run, whose apt process held the apt lock when the Docker step ran
+      # (arm64 bake, 2026-12-04). The VM shuts down after the bake, so no
+      # restart is needed. The export covers every apt call in this script.
+      export NEEDRESTART_SUSPEND=1
+
+      log "=== Disable automatic apt upgrades ==="
+      # An upgrade that re-executes systemd breaks runc during a job
+      # (f1r3node-rust CI run 47391951628). Security updates come only from
+      # a rebake, which applies them below. The same units are masked in
+      # cloud-init-runner.yml.tmpl.
+      apt_units="apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service"
+      systemctl mask $apt_units
+      systemctl stop apt-daily.timer apt-daily-upgrade.timer || log "WARN: could not stop the apt timers"
+      cat > /etc/apt/apt.conf.d/99-ci-no-auto-upgrades <<'EOF'
+      APT::Periodic::Update-Package-Lists "0";
+      APT::Periodic::Unattended-Upgrade "0";
+      EOF
+      # The apt services are oneshot units: "activating" while they run.
+      apt_wait=0
+      while grep -qE '^(activating|active|deactivating)$' <<<"$(systemctl show -p ActiveState \
+        --value apt-daily.service apt-daily-upgrade.service)"; do
+        if [ "$apt_wait" -ge 900 ]; then
+          log "apt still busy after ${apt_wait}s; the bake stops"
+          exit 1
+        fi
+        sleep 10
+        apt_wait=$((apt_wait + 10))
+      done
+
+      log "=== Apply all package updates, security updates included ==="
+      apt-get update -qq
+      DEBIAN_FRONTEND=noninteractive apt-get -y -qq \
+        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade
+
       log "=== Install Docker CE ==="
       install -m 0755 -d /etc/apt/keyrings
       curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
