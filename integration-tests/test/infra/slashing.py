@@ -174,17 +174,18 @@ def record_pre_state_stakes(
             stakes[block_hash] = pre_state_stake(client, offender_hex, block_hash)
 
 
-def block_dependencies(fetch: Callable[[str], Any], root: Any, floor: int) -> List[Any]:
-    """The blocks that ``root`` cites as a parent or a justification, and the
-    blocks that those blocks cite, above block number ``floor``, in ascending
-    block-number order. ``fetch`` returns the block for a hex hash. A node
-    that holds every block at or below ``floor`` and every returned block
-    holds all the dependencies of ``root``."""
-    found: Dict[str, Any] = {}
+def block_dependencies(
+    fetch: Callable[[str], Any], root: Any, holds: Callable[[str], bool]
+) -> List[Any]:
+    """The blocks that ``root`` depends on through its parents and its
+    justifications, and through theirs, that ``holds`` does not accept, each
+    after every block that it cites. ``fetch`` returns the block for a hex
+    hash. ``holds`` takes a hex hash; the walk does not go past a block that
+    ``holds`` accepts. Each block is read at most once."""
+    ordered: List[Any] = []
     seen = set()
-    frontier = [root]
-    while frontier:
-        block = frontier.pop()
+
+    def visit(block: Any) -> None:
         cited = list(block.header.parentsHashList)
         cited += [j.latestBlockHash for j in block.justifications]
         for raw in cited:
@@ -192,11 +193,14 @@ def block_dependencies(fetch: Callable[[str], Any], root: Any, floor: int) -> Li
             if not block_hash or block_hash in seen:
                 continue
             seen.add(block_hash)
+            if holds(block_hash):
+                continue
             dependency = fetch(block_hash)
-            if dependency.body.state.blockNumber > floor:
-                found[block_hash] = dependency
-                frontier.append(dependency)
-    return sorted(found.values(), key=lambda b: b.body.state.blockNumber)
+            visit(dependency)
+            ordered.append(dependency)
+
+    visit(root)
+    return ordered
 
 
 def rejected_slashes(rejections: Iterable[MergeRejection]) -> FrozenSet[str]:

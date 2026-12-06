@@ -401,43 +401,67 @@ def _names(blocks):
     return [b.blockHash.decode() for b in blocks]
 
 
-def test_block_dependencies_are_the_cited_blocks_above_the_floor_in_order():
+def _cited_first(blocks):
+    position = {b.blockHash: i for i, b in enumerate(blocks)}
+    for block in blocks:
+        cited = list(block.header.parentsHashList)
+        cited += [j.latestBlockHash for j in block.justifications]
+        for raw in cited:
+            if raw in position:
+                assert position[raw] < position[block.blockHash], (
+                    f"{block.blockHash!r} comes before {raw!r}, which it cites"
+                )
+
+
+def test_block_dependencies_stop_at_held_blocks_by_hash():
     lfb = _block("lfb", 2, parents=["old"])
-    heartbeat = _block("hb3", 3, parents=["lfb"], justified=["lfb"])
-    v1_prev = _block("v1p", 3, parents=["lfb"])
-    twin = _block("twin", 4, parents=["hb3"], justified=["hb3", "v1p", "lfb"])
-    _, fetch, _ = _dag(lfb, heartbeat, v1_prev, twin)
+    sibling = _block("sib2", 2, parents=["old"])
+    heartbeat = _block("hb3", 3, parents=["lfb"], justified=["sib2"])
+    twin = _block("twin", 4, parents=["hb3"], justified=["hb3", "lfb"])
+    _, fetch, _ = _dag(lfb, sibling, heartbeat, twin)
+    held = {b"lfb".hex(), b"old".hex()}
 
-    deps = block_dependencies(fetch, twin, floor=2)
+    deps = block_dependencies(fetch, twin, held.__contains__)
 
-    assert sorted(_names(deps)) == ["hb3", "v1p"]
-    assert [b.body.state.blockNumber for b in deps] == [3, 3]
+    assert _names(deps) == ["sib2", "hb3"]
 
 
-def test_block_dependencies_follow_a_missing_chain_and_put_older_blocks_first():
-    lfb = _block("lfb", 2)
+def test_block_dependencies_put_a_same_height_justification_first():
+    a3 = _block("a3", 3, parents=["lfb"])
+    b3 = _block("b3", 3, parents=["lfb"], justified=["a3"])
+    twin = _block("twin", 4, parents=["b3"], justified=["b3", "a3"])
+    _, fetch, _ = _dag(a3, b3, twin)
+
+    deps = block_dependencies(fetch, twin, {b"lfb".hex()}.__contains__)
+
+    assert sorted(_names(deps)) == ["a3", "b3"]
+    _cited_first(deps)
+
+
+def test_block_dependencies_follow_a_missing_chain_oldest_first():
     b3 = _block("b3", 3, parents=["lfb"])
     b4 = _block("b4", 4, parents=["b3"])
     twin = _block("twin", 5, parents=["b4"])
-    _, fetch, _ = _dag(lfb, b3, b4, twin)
+    _, fetch, _ = _dag(b3, b4, twin)
 
-    assert _names(block_dependencies(fetch, twin, floor=2)) == ["b3", "b4"]
+    assert _names(block_dependencies(fetch, twin, {b"lfb".hex()}.__contains__)) == ["b3", "b4"]
 
 
-def test_block_dependencies_fetch_each_block_once_and_stop_at_the_floor():
-    old = _block("old", 1)
-    lfb = _block("lfb", 2, parents=["old"])
+def test_block_dependencies_read_each_block_once_and_never_a_held_block():
     b3 = _block("b3", 3, parents=["lfb"], justified=["lfb"])
-    twin = _block("twin", 4, parents=["b3", "lfb"], justified=["b3", "lfb"])
-    _, fetch, fetched = _dag(old, lfb, b3, twin)
+    c3 = _block("c3", 3, parents=["lfb"], justified=["b3"])
+    twin = _block("twin", 4, parents=["b3", "c3", "lfb"], justified=["b3", "c3", "lfb"])
+    _, fetch, fetched = _dag(b3, c3, twin)
 
-    assert _names(block_dependencies(fetch, twin, floor=2)) == ["b3"]
-    assert sorted(fetched) == sorted([b"b3".hex(), b"lfb".hex()])
+    deps = block_dependencies(fetch, twin, {b"lfb".hex()}.__contains__)
+
+    _cited_first(deps)
+    assert sorted(fetched) == sorted([b"b3".hex(), b"c3".hex()])
 
 
 def test_block_dependencies_skip_empty_hashes():
     twin = _block("twin", 4, justified=[""])
     _, fetch, fetched = _dag(twin)
 
-    assert block_dependencies(fetch, twin, floor=2) == []
+    assert block_dependencies(fetch, twin, lambda h: False) == []
     assert fetched == []

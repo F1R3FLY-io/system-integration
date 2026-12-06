@@ -1177,26 +1177,63 @@ def _child_by(client: NodeClient, node: Node, identity, parent: bytes) -> Option
     return None
 
 
-def _give_missing(client: NodeClient, node: Node, blocks: Sequence[BlockMessage], timeouts):
-    """Send ``node`` each of ``blocks`` that it does not hold, in the given
-    order, and wait until it holds each one. A block that a node proposed
-    just before the test paused it can reach some nodes and not others. A
-    node that lacks it cannot get it while every node that holds it is
-    paused."""
-    for block in blocks:
-        block_hash = block.blockHash.hex()
-        try:
-            node.get_block(block_hash)
-            continue
-        except Exception:
-            pass
-        client.send_block(block, node)
+_DEPENDENCY_DEPTH = 5
+
+
+def _holds(node: Node, block_hash: str) -> bool:
+    try:
+        node.get_block(block_hash)
+        return True
+    except Exception:
+        return False
+
+
+def _read_dependencies(client: NodeClient, node: Node, block: BlockMessage, lfb: str, floor: int):
+    """The blocks that ``block`` depends on, read from ``node`` while it
+    runs, keyed by hex hash. The read stops at ``lfb`` and below block
+    number ``floor``."""
+    blocks: Dict[str, BlockMessage] = {}
+
+    def read(block_hash: str) -> BlockMessage:
+        if block_hash not in blocks:
+            blocks[block_hash] = _fetch(client, block_hash, node)
+        return blocks[block_hash]
+
+    block_dependencies(read, block, lambda h: h == lfb or read(h).body.state.blockNumber < floor)
+    return blocks
+
+
+def _give_missing(
+    client: NodeClient,
+    node: Node,
+    block: BlockMessage,
+    known: Dict[str, BlockMessage],
+    timeouts,
+) -> None:
+    """Send ``node`` each block that ``block`` depends on and ``node`` does
+    not hold, each after the blocks that it cites, and wait until ``node``
+    holds each one. ``known`` holds the blocks that the test read before it
+    paused their proposers. A block that a node proposed just before the
+    test paused it can reach some nodes and not others. A node that lacks it
+    cannot get it while every node that holds it is paused."""
+
+    def known_block(block_hash: str) -> BlockMessage:
+        assert block_hash in known, (
+            f"setup: {node.name} lacks block {block_hash[:10]}..., a dependency of "
+            f"{block.blockHash.hex()[:10]}..., and the test did not read it before the pause"
+        )
+        return known[block_hash]
+
+    for dependency in block_dependencies(known_block, block, lambda h: _holds(node, h)):
+        block_hash = dependency.blockHash.hex()
+        client.send_block(dependency, node)
         try:
             wait_for_block_visible(node, block_hash, timeouts.finalization)
         except TimeoutError as exc:
             raise AssertionError(
                 f"setup: {node.name} did not accept block {block_hash[:10]}... "
-                f"(number {block.body.state.blockNumber}), a dependency of the twin: {exc}"
+                f"(number {dependency.body.state.blockNumber}), a dependency of "
+                f"{block.blockHash.hex()[:10]}...: {exc}"
             ) from exc
 
 
@@ -1245,15 +1282,15 @@ def test_twins_are_judged_alike_whichever_arrives_first(provider, timeouts) -> N
             paused.resume(double)
             double.deploy_string(_HELLO, VALIDATOR1_ID.private_key())
             twin = _fetch(client, double.propose(), double)
-            twin_deps = block_dependencies(
-                lambda h: _fetch(client, h, double), twin, lfb_info.blockNumber
+            twin_deps = _read_dependencies(
+                client, double, twin, lfb, lfb_info.blockNumber - _DEPENDENCY_DEPTH
             )
             paused.pause(double)
             assert twin.seqNum == proposed.seqNum, (
                 f"v1's second node proposed at sequence number {twin.seqNum}, not "
                 f"{proposed.seqNum}: it held v1's block before proposing"
             )
-            assert proposed.blockHash not in {d.blockHash for d in twin_deps}, (
+            assert proposed.blockHash.hex() not in twin_deps, (
                 "the twin cites v1's proposed block, so v4 cannot receive the twin first"
             )
 
@@ -1272,7 +1309,7 @@ def test_twins_are_judged_alike_whichever_arrives_first(provider, timeouts) -> N
 
             paused.pause(v2, v3)
             paused.resume(v4)
-            _give_missing(client, v4, twin_deps, timeouts)
+            _give_missing(client, v4, twin, twin_deps, timeouts)
             client.send_block(twin, v4)
             wait_for_block_visible(v4, twin.blockHash.hex(), timeouts.finalization)
             paused.resume(v2, v3, ro, boot)
