@@ -1,0 +1,109 @@
+# =================================================================
+# F1R3FLY RUST NODE - DEPLOY QUEUES FOR THE LOCAL SHARD
+# =================================================================
+# Overlay on f1r3node-rust.yml: puts a deploy queue in front of each
+# validator. Each queue takes its validator's client host ports (gRPC and
+# HTTP); the validator serves those ports only on the compose network. The
+# privileged gRPC and admin HTTP ports stay on the validators.
+#
+#   docker compose -f compose/f1r3node-rust.yml -f compose/f1r3node-rust-queue.yml up -d
+#
+# F1R3FLY_NODE_IMAGE must name an image that ships /opt/docker/bin/deploy-queue.
+#
+# Port Mapping (client ports now served by the queues):
+#   Validator1:  40411 gRPC, 40413 HTTP -> deploy-queue1
+#   Validator2:  40421 gRPC, 40423 HTTP -> deploy-queue2
+#   Validator3:  40431 gRPC, 40433 HTTP -> deploy-queue3
+
+x-deploy-queue: &default-deploy-queue
+  image: ${F1R3FLY_NODE_IMAGE:?F1R3FLY_NODE_IMAGE must name an image that ships the deploy queue}
+  user: root
+  restart: always
+  networks:
+    - f1r3fly
+  entrypoint: ["/opt/docker/bin/deploy-queue"]
+  environment:
+    - RUST_LOG
+  logging:
+    driver: json-file
+    options:
+      max-size: 100m
+      max-file: "3"
+  healthcheck:
+    test: ["CMD", "curl", "-f", "http://localhost:40403/queue/status"]
+    interval: 30s
+    timeout: 10s
+    retries: 5
+    start_period: 30s
+
+services:
+  validator1:
+    ports: !override
+      - "40410:40400"
+      - "40412:40402"
+      - "40414:40404"
+      - "40415:40405"
+
+  validator2:
+    ports: !override
+      - "40420:40400"
+      - "40422:40402"
+      - "40424:40404"
+      - "40425:40405"
+
+  validator3:
+    ports: !override
+      - "40430:40400"
+      - "40432:40402"
+      - "40434:40404"
+      - "40435:40405"
+
+  deploy-queue1:
+    <<: *default-deploy-queue
+    container_name: rnode.deploy-queue1
+    command:
+      - --node-grpc=http://validator1:40401
+      - --node-http=http://validator1:40403
+      - --data-dir=/var/lib/deploy-queue
+    depends_on:
+      - validator1
+    ports:
+      - "40411:40401"
+      - "40413:40403"
+    volumes:
+      - deploy-queue1-data:/var/lib/deploy-queue
+
+  deploy-queue2:
+    <<: *default-deploy-queue
+    container_name: rnode.deploy-queue2
+    command:
+      - --node-grpc=http://validator2:40401
+      - --node-http=http://validator2:40403
+      - --data-dir=/var/lib/deploy-queue
+    depends_on:
+      - validator2
+    ports:
+      - "40421:40401"
+      - "40423:40403"
+    volumes:
+      - deploy-queue2-data:/var/lib/deploy-queue
+
+  deploy-queue3:
+    <<: *default-deploy-queue
+    container_name: rnode.deploy-queue3
+    command:
+      - --node-grpc=http://validator3:40401
+      - --node-http=http://validator3:40403
+      - --data-dir=/var/lib/deploy-queue
+    depends_on:
+      - validator3
+    ports:
+      - "40431:40401"
+      - "40433:40403"
+    volumes:
+      - deploy-queue3-data:/var/lib/deploy-queue
+
+volumes:
+  deploy-queue1-data:
+  deploy-queue2-data:
+  deploy-queue3-data:

@@ -70,11 +70,16 @@ poetry run shardctl down
 │   ├── consensus-configuration.md  # FTT / synchrony / finalization semantics
 │   ├── troubleshooting.md      # Common issues
 │   ├── development.md          # Development workflow + advanced usage
+│   ├── testnet-bringup.md      # Standing up a long-lived multi-host shard end to end
 │   ├── slashing-mechanism.md   # Slashing summary
 │   ├── slashing-test-plan.md   # Slashing test rewrite plan
 │   └── f1r3drive-guide.md      # F1R3Drive FUSE app
+├── infra/                      # OpenTofu for long-lived shards (operator-local, not committed)
+│   └── <shard>/                # Compartment, VCN, subnet, security list, node instances
 ├── scripts/                    # Operational scripts
 │   ├── shard-setup.sh          # Generate keys, genesis and per-host .env for a long-lived shard
+│   ├── testnet-push.sh         # Ship compose, conf, genesis and env to every node host
+│   ├── testnet-health.sh       # Differential fleet health across every node of a shard
 │   ├── shard-monitor.sh        # Cron health monitor + webhook alerting for a long-lived shard
 │   └── setup-hooks.sh          # Install the pre-commit / pre-push hooks
 ├── COMPOSE_STRUCTURE.md        # Canonical compose reference

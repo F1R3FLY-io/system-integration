@@ -33,12 +33,12 @@ services:
       - --validator-public-key=${VALIDATOR_PUBLIC_KEY:?VALIDATOR_PUBLIC_KEY must be set and must match a bonds.txt entry}
       - --validator-private-key=${VALIDATOR_PRIVATE_KEY:?VALIDATOR_PRIVATE_KEY must be set}
       - --genesis-validator
+    # Clients reach 40401 and 40403 through the deploy-queue service below;
+    # the validator serves them only on the compose network.
     ports:
       - "40400:40400"
-      - "40401:40401"
       # Privileged gRPC (propose, validator operations) - loopback only.
       - "127.0.0.1:40402:40402"
-      - "40403:40403"
       - "40404:40404"
       # Admin HTTP (block-store inspection, internal diagnostics) - loopback only.
       - "127.0.0.1:40405:40405"
@@ -70,5 +70,40 @@ services:
       retries: 5
       start_period: 120s
 
+  # The validator's deploy queue: the public deploy and query API. It holds
+  # deploys durably and releases them to the validator at the pace the shard
+  # includes and finalizes them; every other request passes through.
+  deploy-queue:
+    image: ${F1R3FLY_NODE_IMAGE:?F1R3FLY_NODE_IMAGE must be set - compose resolves :latest silently otherwise}
+    user: root
+    restart: always
+    container_name: rnode.deploy-queue
+    entrypoint: ["/opt/docker/bin/deploy-queue"]
+    command:
+      - --node-grpc=http://validator:40401
+      - --node-http=http://validator:40403
+      - --data-dir=/var/lib/deploy-queue
+    depends_on:
+      - validator
+    ports:
+      - "40401:40401"
+      - "40403:40403"
+    volumes:
+      - deploy-queue-data:/var/lib/deploy-queue
+    environment:
+      - RUST_LOG
+    logging:
+      driver: json-file
+      options:
+        max-size: 100m
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:40403/queue/status"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
 volumes:
   validator-data:
+  deploy-queue-data:
