@@ -211,6 +211,23 @@ def read_limit(read: Callable[[str], Any], lfb: str, floor: int) -> Callable[[st
     return lambda block_hash: block_hash == lfb or read(block_hash).body.state.blockNumber < floor
 
 
+def latest_by_sender(
+    read_heights: Callable[[int, int], Iterable[Any]], sender: str, low: int, tip: int, page: int
+) -> Optional[Any]:
+    """The block of ``sender`` with the highest ``seqNum`` at heights ``low``
+    to ``tip``, or None if there is none. ``read_heights(a, b)`` returns the
+    blocks at heights ``a`` to ``b``; each call covers ``page`` heights or
+    fewer, so that the node does not clamp the result."""
+    if page < 1:
+        raise ValueError(f"page must be positive, got {page}")
+    latest = None
+    for start in range(low, tip + 1, page):
+        for block in read_heights(start, min(start + page - 1, tip)):
+            if block.sender == sender and (latest is None or block.seqNum > latest.seqNum):
+                latest = block
+    return latest
+
+
 def rejected_slashes(rejections: Iterable[MergeRejection]) -> FrozenSet[str]:
     """The 16-character hash prefix of each block whose slash a merge
     rejected."""
