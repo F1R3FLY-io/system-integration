@@ -41,11 +41,13 @@ services:
       - "40445:40405"
     volumes:
       - validator4-data:/var/lib/rnode
+      - validator4-signing:/var/lib/rnode-signing
       - ../conf/rust.conf:/var/lib/rnode/rnode.conf
       - ../genesis/wallets.txt:/var/lib/rnode/genesis/wallets.txt
       - ../genesis/bonds.txt:/var/lib/rnode/genesis/bonds.txt
     environment:
       - OPENAI_ENABLED=${OPENAI_ENABLED:-false}
+      - SIGNING_RECORD_PATH=/var/lib/rnode-signing/record
       # Passed only when set, so conf/rust.conf's logging.filter applies by default.
       - RUST_LOG
     logging:
@@ -95,6 +97,7 @@ services:
 
 volumes:
   validator4-data:
+  validator4-signing:
   deploy-queue4-data:
 
 networks:

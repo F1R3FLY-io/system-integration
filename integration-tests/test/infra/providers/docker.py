@@ -17,7 +17,12 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from ..cleanup import DockerCleanupRegistry, session_patterns
-from ..compose import NODE_LOG_SINK_ARGS, generate_compose
+from ..compose import (
+    NODE_LOG_SINK_ARGS,
+    SIGNING_RECORD_DIR,
+    SIGNING_RECORD_PATH,
+    generate_compose,
+)
 from ..config import NodeConfig, ResourcePaths, ShardConfig, resolve_node_image
 from ..first_use import confirm_fresh_validators, first_use_enabled, register_fresh_shard
 from ..genesis import generate_genesis
@@ -190,6 +195,12 @@ def _docker(*args: str, check: bool = False, timeout: int = 120) -> subprocess.C
         check=check,
         timeout=timeout,
     )
+
+
+def _signing_volume_for(data_volume: str) -> str:
+    """The signing-record volume paired with the node whose data volume is
+    ``data_volume``: kept apart so that removing the data volume leaves it."""
+    return f"{data_volume.removesuffix('-data')}-signing"
 
 
 def _compose(
@@ -1247,6 +1258,25 @@ class DockerProvider:
 
     # ── Standalone lifecycle ────────────────────────────────────────
 
+    def _create_signing_volume(self, data_volume: str) -> None:
+        """Create and register the signing-record volume of a new node with a
+        validator key; recreating the node reuses it."""
+        signing_volume = _signing_volume_for(data_volume)
+        _docker("volume", "create", signing_volume, check=False)
+        self._registry.register_volume(signing_volume)
+
+    @staticmethod
+    def _signing_record_args(data_volume: Optional[str]) -> List[str]:
+        """``docker run`` arguments mounting a node's signing-record volume:
+        the one paired with its named data volume, or an anonymous one beside
+        an anonymous data volume."""
+        mount = (
+            f"{_signing_volume_for(data_volume)}:{SIGNING_RECORD_DIR}"
+            if data_volume
+            else SIGNING_RECORD_DIR
+        )
+        return ["-v", mount, "-e", f"SIGNING_RECORD_PATH={SIGNING_RECORD_PATH}"]
+
     def create_standalone(
         self,
         config: NodeConfig,
@@ -1290,6 +1320,7 @@ class DockerProvider:
             volume_name = f"test-{self._session_id}-standalone{suffix}-data"
         _docker("volume", "create", volume_name, check=False)
         self._registry.register_volume(volume_name)
+        self._create_signing_volume(volume_name)
         volume_arg = f"{volume_name}:/var/lib/rnode"
 
         # Config file selection
@@ -1318,6 +1349,7 @@ class DockerProvider:
             container_name,
             "-v",
             volume_arg,
+            *self._signing_record_args(volume_name),
             "-v",
             f"{conf_path}:/var/lib/rnode/rnode.conf:ro",
             "-v",
@@ -1450,6 +1482,7 @@ class DockerProvider:
             container_name,
             "-v",
             volume_arg,
+            *self._signing_record_args(volume_name),
             "-v",
             f"{self._paths.standalone_conf}:/var/lib/rnode/rnode.conf:ro",
             "-v",
@@ -1539,7 +1572,7 @@ class DockerProvider:
             handle.remove()
             suffix = handle.name.split("standalone")[-1] if "standalone" in handle.name else ""
             vol = f"test-{self._session_id}-standalone{suffix}-data"
-            _docker("volume", "rm", "-f", vol)
+            _docker("volume", "rm", "-f", vol, _signing_volume_for(vol))
             _docker("network", "rm", handle.network_name)
         finally:
             self._ports.release(handle.ports)
@@ -1628,6 +1661,7 @@ class DockerProvider:
             node_name,
             "-v",
             f"{volume_name}:/var/lib/rnode",
+            *(self._signing_record_args(volume_name) if identity else []),
             "-v",
             f"{self._paths.rust_conf}:/var/lib/rnode/rnode.conf:ro",
             "-p",
@@ -1654,6 +1688,8 @@ class DockerProvider:
             raise RuntimeError("First-use requires a fresh joiner volume")
         _docker("volume", "create", volume_name)
         self._registry.register_volume(volume_name)
+        if identity:
+            self._create_signing_volume(volume_name)
 
         _ensure_no_container(node_name)
         _ensure_network(shard_network)

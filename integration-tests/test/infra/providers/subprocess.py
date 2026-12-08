@@ -603,6 +603,7 @@ class SubprocessProvider:
         # + defaults.conf) drives log levels. A RUST_LOG set by the caller still passes
         # through via os.environ.copy() above and takes precedence.
         env.setdefault("OPENAI_ENABLED", "false")
+        env.update(self._signing_record_env(role_key))
         if extra_env:
             env.update(extra_env)
 
@@ -628,6 +629,13 @@ class SubprocessProvider:
             tls_certificate_path=self._tls_certificate_path(cert_subdir, data_dir),
             identity=identity,
         )
+
+    def _signing_record_env(self, subdir: str) -> dict:
+        """SIGNING_RECORD_PATH for the node whose data directory is ``subdir``:
+        beside the data directory, so removing the data leaves the record.
+        conf/rust.conf and conf/standalone-dev.conf read it; a node without a
+        validator key never opens it."""
+        return {"SIGNING_RECORD_PATH": str(self._session_root / f"{subdir}-signing" / "record")}
 
     def _tls_certificate_path(self, cert_subdir: Optional[str], data_dir: Path) -> Path:
         # Without a shipped keypair the node generates one in its data dir.
@@ -1217,6 +1225,7 @@ class SubprocessProvider:
         # + defaults.conf) drives log levels. A RUST_LOG set by the caller still passes
         # through via os.environ.copy() above and takes precedence.
         env.setdefault("OPENAI_ENABLED", "false")
+        env.update(self._signing_record_env(subdir))
 
         log_fh = open(log_path, log_mode)
         proc = subprocess.Popen(
