@@ -15,6 +15,7 @@ from test.infra.slashing import (  # noqa: E402
     block_dependencies,
     classify_reissues,
     epoch_boundaries,
+    latest_by_sender,
     merge_rejections,
     moved_once,
     pre_state_stake,
@@ -496,3 +497,72 @@ def test_the_read_limit_reads_a_sibling_of_the_lfb():
     deps = block_dependencies(fetch, twin, read_limit(fetch, b"lfb".hex(), floor=2))
 
     assert _names(deps) == ["b6", "sib7", "hb8"]
+
+
+def _heights(*blocks):
+    calls = []
+
+    def read(low, high):
+        calls.append((low, high))
+        return sorted(
+            (b for b in blocks if low <= b.blockNumber <= high), key=lambda b: b.blockNumber
+        )
+
+    return read, calls
+
+
+def _info(sender, seq, number):
+    return SimpleNamespace(sender=sender, seqNum=seq, blockNumber=number)
+
+
+def test_latest_by_sender_finds_a_block_far_below_the_tip():
+    found = _info("v1", 2, 4)
+    others = [_info(f"v{2 + n % 3}", n, 5 + n) for n in range(40)]
+    read, _ = _heights(found, *others)
+
+    assert latest_by_sender(read, "v1", low=4, tip=44, page=50) is found
+
+
+def test_latest_by_sender_takes_the_highest_sequence_number_across_pages():
+    found = _info("v1", 2, 4)
+    later = _info("v1", 3, 23)
+    read, calls = _heights(found, later, _info("v2", 9, 30))
+
+    assert latest_by_sender(read, "v1", low=4, tip=30, page=10) is later
+    assert calls == [(4, 13), (14, 23), (24, 30)]
+
+
+def test_latest_by_sender_takes_a_later_block_at_a_lower_height():
+    earlier = _info("v1", 10, 50)
+    later = _info("v1", 11, 49)
+    read, _ = _heights(earlier, later, _info("v2", 3, 51))
+
+    assert latest_by_sender(read, "v1", low=0, tip=51, page=50) is later
+
+
+def test_latest_by_sender_keeps_the_first_block_read_of_equal_sequence_numbers():
+    first = _info("v1", 4, 7)
+    twin = _info("v1", 4, 8)
+    read, _ = _heights(twin, first)
+
+    assert latest_by_sender(read, "v1", low=0, tip=8, page=50) is first
+
+
+def test_latest_by_sender_reads_nothing_when_low_is_above_tip():
+    read, calls = _heights(_info("v1", 1, 3))
+
+    assert latest_by_sender(read, "v1", low=5, tip=4, page=50) is None
+    assert calls == []
+
+
+def test_latest_by_sender_ignores_other_senders_and_returns_none_without_a_block():
+    read, _ = _heights(_info("v2", 5, 6), _info("v3", 7, 7))
+
+    assert latest_by_sender(read, "v1", low=0, tip=10, page=50) is None
+
+
+def test_latest_by_sender_needs_a_positive_page():
+    read, _ = _heights()
+
+    with pytest.raises(ValueError):
+        latest_by_sender(read, "v1", low=0, tip=1, page=0)
