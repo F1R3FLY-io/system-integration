@@ -204,9 +204,9 @@ def _silence(
     and return its latest block once every running node holds it.
 
     The other validators go on proposing while the node is paused, so the
-    search after the pause reads every height from the block found before
-    the pause up to the observer's tip, and not only the most recent
-    heights."""
+    search after the pause reads every height that the observer holds, and
+    not only the most recent heights. A later block of a validator can be at
+    a lower height than an earlier one, so the search starts at height 0."""
 
     def _recent():
         own = [b for b in ro.get_blocks(10) if b.sender == identity.public_hex]
@@ -223,9 +223,7 @@ def _silence(
 
     def _latest():
         tip = max((b.blockNumber for b in ro.get_blocks(1)), default=found.blockNumber)
-        return latest_by_sender(
-            ro.get_blocks_by_heights, identity.public_hex, found.blockNumber, tip, _HEIGHT_PAGE
-        )
+        return latest_by_sender(ro.get_blocks_by_heights, identity.public_hex, 0, tip, _HEIGHT_PAGE)
 
     latest = poll_until(
         predicate=_latest,

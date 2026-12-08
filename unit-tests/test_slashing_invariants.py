@@ -504,7 +504,9 @@ def _heights(*blocks):
 
     def read(low, high):
         calls.append((low, high))
-        return [b for b in blocks if low <= b.blockNumber <= high]
+        return sorted(
+            (b for b in blocks if low <= b.blockNumber <= high), key=lambda b: b.blockNumber
+        )
 
     return read, calls
 
@@ -528,6 +530,29 @@ def test_latest_by_sender_takes_the_highest_sequence_number_across_pages():
 
     assert latest_by_sender(read, "v1", low=4, tip=30, page=10) is later
     assert calls == [(4, 13), (14, 23), (24, 30)]
+
+
+def test_latest_by_sender_takes_a_later_block_at_a_lower_height():
+    earlier = _info("v1", 10, 50)
+    later = _info("v1", 11, 49)
+    read, _ = _heights(earlier, later, _info("v2", 3, 51))
+
+    assert latest_by_sender(read, "v1", low=0, tip=51, page=50) is later
+
+
+def test_latest_by_sender_keeps_the_first_block_read_of_equal_sequence_numbers():
+    first = _info("v1", 4, 7)
+    twin = _info("v1", 4, 8)
+    read, _ = _heights(twin, first)
+
+    assert latest_by_sender(read, "v1", low=0, tip=8, page=50) is first
+
+
+def test_latest_by_sender_reads_nothing_when_low_is_above_tip():
+    read, calls = _heights(_info("v1", 1, 3))
+
+    assert latest_by_sender(read, "v1", low=5, tip=4, page=50) is None
+    assert calls == []
 
 
 def test_latest_by_sender_ignores_other_senders_and_returns_none_without_a_block():

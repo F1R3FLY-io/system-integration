@@ -65,10 +65,10 @@ Agreed: the cause is the 10-height window, and the node is correct. I found the 
 Fix on branch `fix/issue-1283-silence-height-window`:
 
 - `integration-tests/test/infra/slashing.py`: new `latest_by_sender(read_heights, sender, low, tip, page)`. It reads heights `low` to `tip` in pages of `page` heights or fewer and returns the block of `sender` with the highest `seqNum`.
-- `integration-tests/test/tests/custom/test_slash.py`: `_silence` keeps the block that the first poll finds. After the pause, the poll reads the observer from the height of that block to the tip, in pages of `_HEIGHT_PAGE`. The found block is always in the range, so the poll cannot return empty when the tip moves. The fix applies to both callers: validator1 directly, and validator2 through `_equivocate`. The timeouts do not change.
-- `unit-tests/test_slashing_invariants.py`: tests without a node for a block 40 heights below the tip, the highest `seqNum` across pages, other senders, and the page check.
+- `integration-tests/test/tests/custom/test_slash.py`: after the pause, `_silence` reads every height that the observer holds, from 0 to the tip, in pages of `_HEIGHT_PAGE`. The block that the first poll finds is always in the range, so the poll cannot return empty when the tip moves. The fix applies to both callers: validator1 directly, and validator2 through `_equivocate`. The timeouts do not change.
+- `unit-tests/test_slashing_invariants.py`: tests without a node for a block 40 heights below the tip, the highest `seqNum` across pages, a later block at a lower height, equal `seqNum`, `low` above the tip, other senders, and the page check.
 
-The node requires a block number of max(parent numbers) + 1 (`Validate::block_number`), and the parents need not include the proposer's previous block. A later block of the paused validator below the found height is thus possible but not expected. In that case the test uses the found block, which every running node holds.
+The node requires a block number of max(parent numbers) + 1 (`Validate::block_number`), and the parents need not include the proposer's previous block. Thus a later block of a validator can be at a lower height than an earlier one (a review reproduced sequence 11 at height 49 and sequence 10 at height 50). For this reason the search starts at height 0 and not at the height of the found block.
 
 We will post the `main` merge SHA here.
 

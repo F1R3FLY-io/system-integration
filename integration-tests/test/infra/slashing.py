@@ -215,9 +215,16 @@ def latest_by_sender(
     read_heights: Callable[[int, int], Iterable[Any]], sender: str, low: int, tip: int, page: int
 ) -> Optional[Any]:
     """The block of ``sender`` with the highest ``seqNum`` at heights ``low``
-    to ``tip``, or None if there is none. ``read_heights(a, b)`` returns the
-    blocks at heights ``a`` to ``b``; each call covers ``page`` heights or
-    fewer, so that the node does not clamp the result."""
+    to ``tip``, both included, or None if there is none (also when ``low`` is
+    above ``tip``). Of blocks with the same ``seqNum``, the first one read is
+    kept. ``read_heights(a, b)`` returns the blocks at heights ``a`` to
+    ``b``; each call covers ``page`` heights or fewer, so that the node does
+    not clamp the result.
+
+    The node gives a block the number of its highest parent plus 1, and the
+    parents need not include the sender's previous block. Thus a later block
+    of a sender can be at a lower height than an earlier one: ``low`` must
+    be below every block that can be the latest."""
     if page < 1:
         raise ValueError(f"page must be positive, got {page}")
     latest = None
