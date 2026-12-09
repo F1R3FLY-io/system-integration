@@ -440,9 +440,9 @@ def _activate_and_verify_participation(shard, ro, proposer, joiner, identity, bo
     proposer_role = proposer.name.split(".")[-1]
     proposer_id = _GENESIS_BY_NAME[proposer_role]
 
-    # 5. Advance past the epoch boundary (activation). Matches retired
-    # (finalization * 2): the boundary is multiple blocks out under load.
-    epoch_target = bond_block.blockNumber + _EPOCH_LENGTH
+    # 5. Advance past two epoch boundaries: the first picks the joiner, the
+    # second activates it. Multiple blocks out under load.
+    epoch_target = bond_block.blockNumber + 2 * _EPOCH_LENGTH
 
     # Reaching the epoch boundary is an inherently multi-block wait; with bg off,
     # block production is heartbeat-paced, so use epoch_transition, not finalization * 2.
@@ -457,7 +457,7 @@ def _activate_and_verify_participation(shard, ro, proposer, joiner, identity, bo
 
     poll_until(
         predicate=_joiner_activated,
-        timeout=timeouts.epoch_transition * 3,
+        timeout=timeouts.epoch_transition * 6,
         interval=timeouts.poll_interval,
         description=f"{identity.name} active on joiner after epoch boundary #{epoch_target}",
     )

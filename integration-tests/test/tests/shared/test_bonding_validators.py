@@ -427,30 +427,15 @@ def _bond_lifecycle(
     )
     bond_block_info = proposer_node.get_block(bond_block_hash)
     bond_block_bonds = {b.validator: parse_amount(b.stake) for b in bond_block_info.blockInfo.bonds}
-    # The joiner is sealed into the ledger by this block but activates
-    # only at an epoch boundary. Off-boundary, the bond block's active
-    # map is exactly the pre-bond set. ON a boundary, closeBlock
-    # activates the joiner in the same block, but heartbeat and
-    # multi-parent processing can validly leave the block header
-    # carrying either side of the transition (pre- or post-activation
-    # weights) — accept both. Activation itself is never waived: Phase 5
-    # below still requires the exact post-bond map on a later finalized
-    # block, cross-node. The observed map must equal an independently
-    # computed candidate, keeping the cross-node check a correctness
-    # assertion rather than a divergence detector.
-    post_bond_bonds = {**bonds_pre, joiner_identity.public_hex: _BOND_AMOUNT}
-    on_boundary = bond_block_number % _EPOCH_LENGTH == 0
-    allowed_maps = (bonds_pre, post_bond_bonds) if on_boundary else (bonds_pre,)
-    assert any(bond_block_bonds == m for m in allowed_maps), (
+    # The joiner is sealed into the ledger by this block but is picked at
+    # the first epoch boundary at or after it and active only from the
+    # next, so the bond block's active map is exactly the pre-bond set.
+    # Phase 5 below requires the post-bond map on a later finalized block,
+    # cross-node.
+    assert bond_block_bonds == bonds_pre, (
         f"Bond block #{bond_block_number} ({bond_block_hash[:16]}) active bonds "
-        f"map mismatch (on_boundary={on_boundary}): got {sorted(bond_block_bonds)}, "
-        f"allowed {[sorted(m) for m in allowed_maps]}"
+        f"map mismatch: got {sorted(bond_block_bonds)}, expected {sorted(bonds_pre)}"
     )
-    # Not circular: the assert above pins bond_block_bonds to an
-    # independently computed candidate, so passing it here is
-    # value-identical to passing that candidate — and on a boundary it
-    # additionally rejects a split where nodes hold different (each
-    # individually valid) sides of the transition.
     assert_bonds_map_consistent_across_nodes(
         [v1, v2, v3, joiner, ro],
         bond_block_hash,
@@ -479,8 +464,8 @@ def _bond_lifecycle(
         len(bonded),
     )
 
-    # ── Phase 5: epoch boundary ──────────────────────────────────
-    epoch_target = bond_block_number + _EPOCH_LENGTH
+    # ── Phase 5: two epoch boundaries (pick, then activate) ──────
+    epoch_target = bond_block_number + 2 * _EPOCH_LENGTH
     expected_active_bonds = {**bonds_pre, joiner_identity.public_hex: _BOND_AMOUNT}
 
     def _activated_lfb():
@@ -492,7 +477,7 @@ def _bond_lifecycle(
 
     activated_lfb = poll_until(
         predicate=_activated_lfb,
-        timeout=timeouts.epoch_transition,
+        timeout=timeouts.epoch_transition * 2,
         interval=timeouts.poll_interval,
         description=f"{joiner_identity.name} active after epoch boundary #{epoch_target}",
     )

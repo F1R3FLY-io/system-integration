@@ -60,6 +60,7 @@ from .base import (
     RetiredLogSnapshot,
     archive_handles,
     archive_root_for,
+    genesis_pin_env,
     wait_for_deploy_queues,
     wait_for_handles_or_archive,
 )
@@ -1318,6 +1319,7 @@ class SubprocessProvider:
             cli_args=cli,
             cert_subdir=None,  # joiners/observers auto-generate
             identity=identity,
+            extra_env=genesis_pin_env(bootstrap_handle),
         )
 
         self._active_handles.append(handle)

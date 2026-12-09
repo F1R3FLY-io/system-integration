@@ -41,6 +41,7 @@ from .base import (
     RetiredLogSnapshot,
     archive_handles,
     archive_root_for,
+    genesis_pin_env,
     wait_for_deploy_queues,
     wait_for_handles_or_archive,
 )
@@ -1662,6 +1663,11 @@ class DockerProvider:
             "-v",
             f"{volume_name}:/var/lib/rnode",
             *(self._signing_record_args(volume_name) if identity else []),
+            *(
+                arg
+                for name, value in genesis_pin_env(bootstrap_handle).items()
+                for arg in ("-e", f"{name}={value}")
+            ),
             "-v",
             f"{self._paths.rust_conf}:/var/lib/rnode/rnode.conf:ro",
             "-p",

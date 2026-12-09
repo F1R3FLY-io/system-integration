@@ -355,6 +355,22 @@ def archive_handles(handles: Sequence[NodeHandle], archive_dir: Path) -> None:
             logger.warning("archive_handles: %s failed: %s", h.name, e)
 
 
+GENESIS_BLOCK_HASH = "GENESIS_BLOCK_HASH"
+
+
+def genesis_pin_env(bootstrap: NodeHandle) -> dict:
+    """The genesis pin for a node joining ``bootstrap``'s shard: the chain id
+    the bootstrap reports in ``/api/status``, as GENESIS_BLOCK_HASH, which
+    conf/rust.conf reads. Empty when the bootstrap reports none: a node
+    built before the field, or one that does not know its chain yet."""
+    status = requests.get(
+        f"http://{bootstrap.grpc_host}:{bootstrap.ports.http}/api/status", timeout=30
+    )
+    status.raise_for_status()
+    chain_id = status.json().get("chainId")
+    return {GENESIS_BLOCK_HASH: chain_id} if chain_id else {}
+
+
 def wait_for_deploy_queues(status_urls: Sequence[str], timeout: float) -> None:
     """Wait until every deploy queue answers ``GET /queue/status``.
 
