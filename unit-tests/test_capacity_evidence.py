@@ -3,7 +3,10 @@ run_load events that write them, without a node."""
 
 import importlib
 import json
+import os
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -120,6 +123,30 @@ def test_different_genesis_hashes_are_an_error_in_the_ceremony(tmp_path, nodes):
     assert "different genesis hashes" in ceremony["error"]
 
 
+def test_no_genesis_hash_is_an_error_in_the_ceremony(tmp_path, nodes):
+    _, by_url = nodes
+    down = FakeNode("validator2", down=True)
+    by_url[down.http_url] = down
+    evidence_mod.CapacityEvidence(tmp_path).shard_ready([down])
+    ceremony = read(tmp_path / "ceremony.json")
+    assert ceremony["genesis_hash"] is None
+    assert ceremony["error"] == "no node reported a genesis hash"
+
+
+def test_an_evidence_error_does_not_stop_the_load(tmp_path, nodes, monkeypatch):
+    made, _ = nodes
+    evidence = evidence_mod.CapacityEvidence(tmp_path, sleep=lambda s: None)
+    evidence.shard_ready(made)
+
+    def broken(relative, value):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(evidence, "_write_json", broken)
+    evidence.on_event("before_prepare")
+    evidence.on_event("prepare_failed")
+    assert evidence.setup_failed
+
+
 def test_a_failed_ceremony_has_no_genesis_hash(tmp_path):
     evidence_mod.CapacityEvidence(tmp_path).ceremony_failed(TimeoutError("boot did not start"))
     assert read(tmp_path / "ceremony.json") == {
@@ -149,6 +176,7 @@ def test_events_write_smoke_after_the_settle_wait_and_step_metrics(tmp_path, nod
     evidence.on_event("step_start", "mix@1")
     evidence.on_event("step_end", "mix@1")
     evidence.on_event("drained")
+    evidence.logs([])
     labels = sorted(p.name for p in (tmp_path / "metrics").iterdir())
     assert labels == ["drained", "mix@1-end", "mix@1-start", "ready"]
     assert (tmp_path / "metrics" / "mix@1-end" / "validator1.prom").exists()
@@ -159,11 +187,89 @@ def test_a_failed_setup_writes_smoke_without_the_wait(tmp_path, nodes):
     slept = []
     evidence = evidence_mod.CapacityEvidence(tmp_path, sleep=slept.append)
     evidence.shard_ready(made)
+    assert not evidence.setup_failed
     evidence.on_event("before_prepare")
     evidence.on_event("prepare_failed")
 
-    assert slept == []
+    assert slept == [] and evidence.setup_failed
     assert read(tmp_path / "smoke.json")["deploys_terminal"] is False
+
+
+def test_step_scrapes_do_not_wait_for_a_slow_node(tmp_path, nodes, monkeypatch):
+    made, _ = nodes
+    gate = threading.Event()
+    slow = FakeNode("validator2")
+    original = slow.http_get
+
+    def held(path, timeout=60):
+        gate.wait(5)
+        return original(path, timeout)
+
+    slow.http_get = held
+    evidence = evidence_mod.CapacityEvidence(tmp_path)
+    evidence._nodes = [*made, slow]
+
+    started = time.monotonic()
+    evidence.on_event("step_start", "mix@1")
+    evidence.on_event("step_end", "mix@1")
+    evidence.on_event("drained")
+    assert time.monotonic() - started < 1.0
+    assert not (tmp_path / "metrics" / "mix@1-start" / "validator2.prom").exists()
+
+    gate.set()
+    evidence.logs([])
+    for label in ("mix@1-start", "mix@1-end", "drained"):
+        assert (tmp_path / "metrics" / label / "validator2.prom").exists()
+
+
+def test_ready_scrapes_share_one_deadline(tmp_path, nodes, monkeypatch):
+    made, _ = nodes
+    monkeypatch.setattr(evidence_mod, "METRICS_SECONDS", 0.5)
+    gate = threading.Event()
+    slow = [FakeNode(f"validator{i}") for i in (2, 3, 4)]
+    for node in slow:
+        original = node.http_get
+        node.http_get = lambda path, timeout=60, original=original: (gate.wait(5), original(path))[
+            1
+        ]
+    evidence = evidence_mod.CapacityEvidence(tmp_path)
+    evidence._nodes = [*made, *slow]
+
+    started = time.monotonic()
+    evidence.metrics("ready")
+    assert time.monotonic() - started < 1.5
+    assert (tmp_path / "metrics" / "ready" / "validator1.prom").exists()
+    gate.set()
+
+
+def test_a_directory_with_files_is_refused(tmp_path):
+    (tmp_path / "smoke.json").write_text("{}")
+    with pytest.raises(ValueError, match="use a new directory for each attempt"):
+        evidence_mod.CapacityEvidence(tmp_path)
+    assert evidence_mod.CapacityEvidence(tmp_path / "new").root == tmp_path / "new"
+
+
+def test_a_failed_ceremony_keeps_the_startup_logs_of_this_session(tmp_path):
+    archive = tmp_path / "archive"
+    old = archive / "shard0" / "boot.log"
+    old.parent.mkdir(parents=True)
+    old.write_text("earlier session")
+    os.utime(old, (1, 1))
+    evidence = evidence_mod.CapacityEvidence(tmp_path / "evidence")
+    new = archive / "shard1" / "validator1.log"
+    new.parent.mkdir(parents=True)
+    new.write_text("readiness failed")
+
+    evidence.ceremony_failed(TimeoutError("not running"), SimpleNamespace(_archive_dir=archive))
+    startup = tmp_path / "evidence" / "logs" / "startup"
+    assert (startup / "shard1" / "validator1.log").read_text() == "readiness failed"
+    assert not (startup / "shard0").exists()
+
+
+def test_a_failed_ceremony_without_a_provider_archive_writes_only_the_ceremony(tmp_path):
+    evidence = evidence_mod.CapacityEvidence(tmp_path)
+    evidence.ceremony_failed(RuntimeError("no image"), SimpleNamespace())
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["ceremony.json"]
 
 
 def test_logs_are_archived_per_handle(tmp_path):

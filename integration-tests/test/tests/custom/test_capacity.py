@@ -43,8 +43,10 @@ node to converge, for an adopted shard whose observers lag).
 
 CAPACITY_EVIDENCE_DIR writes the session's evidence files (ceremony, node
 identities, /metrics at each step, setup smoke, node logs) into that
-directory; see infra/capacity_evidence.py. With it, CAPACITY_SETUP_ONLY=1
-stops after the workload's setup, without steps.
+directory, which must be empty or absent; see infra/capacity_evidence.py. With
+it, CAPACITY_SETUP_ONLY=1 stops after the workload's setup, without steps, and
+passes when it wrote the evidence, also when the setup failed: the caller
+decides the smoke verdict.
 
 Against an existing shard (``--provider=remote --inventory <file>
 --skip-setup --session-id <shard>``) the inventory's deployers are the
@@ -128,7 +130,10 @@ def test_capacity_ramp(request, provider, timeouts, remote_inventory, protocol_v
         shard = _acquire_shard(request, provider, timeouts, config)
     except Exception as exc:
         if evidence is not None:
-            evidence.ceremony_failed(exc)
+            try:
+                evidence.ceremony_failed(exc, provider)
+            except Exception:
+                logging.exception("The failed ceremony was not written to the evidence")
         raise
     try:
         if evidence is not None:
@@ -142,21 +147,27 @@ def test_capacity_ramp(request, provider, timeouts, remote_inventory, protocol_v
             settings.mix,
             protocol_version=protocol_version,
         )
-        run = run_load(
-            shard,
-            senders,
-            workload,
-            [Step(f"{workload.name}@{rate:g}", rate, settings.hold) for rate in settings.rates],
-            timeouts,
-            resubmit=settings.resubmit,
-            stop_on_failure=True,
-            spread=settings.spread,
-            out=settings.out,
-            wait_for_baseline=not settings.skip_baseline,
-            protocol_version=protocol_version,
-            on_event=evidence.on_event if evidence is not None else None,
-            setup_only=setup_only,
-        )
+        try:
+            run = run_load(
+                shard,
+                senders,
+                workload,
+                [Step(f"{workload.name}@{rate:g}", rate, settings.hold) for rate in settings.rates],
+                timeouts,
+                resubmit=settings.resubmit,
+                stop_on_failure=True,
+                spread=settings.spread,
+                out=settings.out,
+                wait_for_baseline=not settings.skip_baseline,
+                protocol_version=protocol_version,
+                on_event=evidence.on_event if evidence is not None else None,
+                setup_only=setup_only,
+            )
+        except Exception:
+            if setup_only and evidence is not None and evidence.setup_failed:
+                logging.warning("The workload's setup failed; smoke.json holds the result")
+                return
+            raise
         if run is None:
             return
         summary = run.summary
@@ -173,6 +184,8 @@ def test_capacity_ramp(request, provider, timeouts, remote_inventory, protocol_v
             f"the shard stalled or broke in {summary['failed_steps']}"
         )
     finally:
-        if evidence is not None:
-            evidence.logs(shard.handles)
-        shard.destroy()
+        try:
+            if evidence is not None:
+                evidence.logs(shard.handles)
+        finally:
+            shard.destroy()
