@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import re
 import time
-from typing import Callable, Dict, Optional, TypeVar
+from typing import Callable, Dict, Optional, Pattern, TypeVar, Union
 
 from f1r3fly.polling import (
     DeployError,
@@ -97,28 +97,24 @@ def poll_until(
     )
 
 
-# The node's vabn-expiration rejection, verbatim shape (captured from soak
-# preflight 31919610258):
-#   "Deploy validAfterBlockNumber 157 has expired at block 207 with deploy
-#    lifespan 50."
-# Retrying a submission is safe ONLY on this rejection — it is the node's
-# guarantee that the deploy was NOT accepted, so a resend cannot
-# double-submit. The regex is the retry GATE, not just a height extractor:
-# anything that does not match this exact shape must be recorded as a
-# failure, never retried. unit-tests/test_vabn_expiration_matcher.py pins
-# the shape against the captured node wording, so silent drift on either
-# side fails a sub-second test instead of degrading retry behavior.
+# The vabn-expiration rejection, verbatim shape, as both the node and the
+# deploy queue word it:
+#   "deploy_expired: validAfterBlockNumber 157 has expired at block 207 with
+#    deploy lifespan 50."
+# The load runner checks the typed rejection and the deploy ID, then uses
+# the node's message to extract the current height. The exact shape is
+# covered by unit-tests/test_vabn_expiration_matcher.py.
 VABN_EXPIRED_PATTERN = re.compile(
-    r"Deploy validAfterBlockNumber \d+ has expired at block (\d+) with deploy lifespan \d+"
+    r"deploy_expired: validAfterBlockNumber \d+ has expired at block (\d+) "
+    r"with deploy lifespan \d+"
 )
 
 
 def parse_vabn_expiration(message: str) -> Optional[int]:
     """The node's CURRENT height from a vabn-expiration rejection, else None.
 
-    A non-None return simultaneously authorizes a retry (the node rejected,
-    nothing was accepted) and supplies the freshest possible height for the
-    replacement validAfterBlockNumber.
+    The caller verifies the refusal for the signed deploy before using the
+    height for the replacement validAfterBlockNumber.
     """
     match = VABN_EXPIRED_PATTERN.search(message)
     return int(match.group(1)) if match else None
@@ -154,6 +150,7 @@ __all__ = [
     "wait_for_block_visible",
     "wait_for_block_visible_on_all_nodes",
     "wait_for_block_justified",
+    "wait_for_log_match",
     "lfb_number",
     "wait_for_lfb_at_least",
     "wait_for_lfb_converged",
@@ -685,6 +682,34 @@ def wait_for_block_justified(node, validator_pubkey: str, block_hash: str, timeo
         timeout=timeout,
         interval=2.0,
         description=f"block {block_hash[:16]}... justified by {validator_pubkey[:16]}... on {node.name}",
+    )
+
+
+def wait_for_log_match(
+    node,
+    pattern: Union[str, Pattern[str]],
+    timeout: int,
+    interval: float = 1.0,
+):
+    """Poll the node's log for a regex match. Compiles ``pattern`` if str.
+
+    Used by the slashing E2E tests to wait for the receiving validator's
+    ``"Recording invalid block ... for <Variant>."`` log line before
+    triggering the slash proposal. Returns the ``re.Match`` on success;
+    raises ``TimeoutError`` if the pattern doesn't appear within
+    ``timeout`` seconds.
+    """
+    compiled = re.compile(pattern) if isinstance(pattern, str) else pattern
+
+    def _check():
+        match = compiled.search(node.logs())
+        return match if match else None
+
+    return poll_until(
+        predicate=_check,
+        timeout=timeout,
+        interval=interval,
+        description=f"log on {node.name} matches {compiled.pattern!r}",
     )
 
 

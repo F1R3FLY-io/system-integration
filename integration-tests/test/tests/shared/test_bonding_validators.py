@@ -55,6 +55,7 @@ from typing import List, Optional
 
 import pytest
 from f1r3fly.client import F1r3flyClientException
+from f1r3fly.token_amount import parse as parse_amount
 
 from ...infra.assertions import (
     assert_all_deploys_finalized_on_all_nodes,
@@ -69,6 +70,7 @@ from ...infra.keys import (
     VALIDATOR4_ID,
     VALIDATOR5_ID,
 )
+from ...infra.node import MAX_PHLO_LIMIT
 from ...infra.polling import (
     poll_until,
     wait_for_block_visible,
@@ -107,7 +109,7 @@ _EPOCH_LENGTH = 4
 # during Phase A sub-phases 1-5 (~30s window), so total deploy count
 # stays bounded (~45 deploys).
 _BG_LOAD_INTERVAL = 2.0
-_BG_LOAD_PHLO_LIMIT = 100_000_000
+_BG_LOAD_PHLO_LIMIT = MAX_PHLO_LIMIT
 
 
 @pytest.fixture(scope="module")
@@ -339,7 +341,7 @@ def _bond_lifecycle(
 
     # ── Phase 1: pre-bond state ──────────────────────────────────
     current_lfb = v1.last_finalized_block()
-    bonds_pre = {b.validator: b.stake for b in current_lfb.blockInfo.bonds}
+    bonds_pre = {b.validator: parse_amount(b.stake) for b in current_lfb.blockInfo.bonds}
     assert joiner_identity.public_hex not in bonds_pre, (
         f"Joiner {joiner_identity.name} already in bonds pre-bond: {sorted(bonds_pre)}"
     )
@@ -367,7 +369,7 @@ def _bond_lifecycle(
         joiner.deploy_string(
             f'@"pre-bond-{joiner_identity.name}"!(0)',
             joiner_identity.private_key(),
-            phlo_limit=100_000_000,
+            phlo_limit=MAX_PHLO_LIMIT,
             phlo_price=1,
         )
     with pytest.raises(F1r3flyClientException, match="validator is not bonded"):
@@ -379,7 +381,7 @@ def _bond_lifecycle(
         rho_file_path="resources/wallets/bond.rho",
         private_key=joiner_identity.private_key(),
         substitutions={"%AMOUNT": str(_BOND_AMOUNT)},
-        phlo_limit=100_000_000,
+        phlo_limit=MAX_PHLO_LIMIT,
         phlo_price=1,
     )
     # Bond deploy needs a generous budget: under heartbeat-only
@@ -424,7 +426,7 @@ def _bond_lifecycle(
         bond_block_hash[:16],
     )
     bond_block_info = proposer_node.get_block(bond_block_hash)
-    bond_block_bonds = {b.validator: b.stake for b in bond_block_info.blockInfo.bonds}
+    bond_block_bonds = {b.validator: parse_amount(b.stake) for b in bond_block_info.blockInfo.bonds}
     # The joiner is sealed into the ledger by this block but activates
     # only at an epoch boundary. Off-boundary, the bond block's active
     # map is exactly the pre-bond set. ON a boundary, closeBlock
@@ -483,7 +485,7 @@ def _bond_lifecycle(
 
     def _activated_lfb():
         lfb = proposer_node.last_finalized_block()
-        active_bonds = {b.validator: b.stake for b in lfb.blockInfo.bonds}
+        active_bonds = {b.validator: parse_amount(b.stake) for b in lfb.blockInfo.bonds}
         if lfb.blockInfo.blockNumber >= epoch_target and active_bonds == expected_active_bonds:
             return lfb
         return None
@@ -528,7 +530,7 @@ def _bond_lifecycle(
     joiner.deploy_string(
         f'@"joiner-active-{joiner_identity.name}"!(1)',
         joiner_identity.private_key(),
-        phlo_limit=100_000_000,
+        phlo_limit=MAX_PHLO_LIMIT,
         phlo_price=1,
     )
 
@@ -578,7 +580,7 @@ def _bond_lifecycle(
     v1.deploy_string(
         f'@"v1-after-{joiner_identity.name}"!(2)',
         VALIDATOR1_ID.private_key(),
-        phlo_limit=100_000_000,
+        phlo_limit=MAX_PHLO_LIMIT,
         phlo_price=1,
     )
 
@@ -638,7 +640,7 @@ def _bond_lifecycle(
         deploy_id = node.deploy_string(
             f'@"liveness-{node.name}-{joiner_identity.name}"!(1)',
             key.private_key(),
-            phlo_limit=100_000_000,
+            phlo_limit=MAX_PHLO_LIMIT,
             phlo_price=1,
         )
         wait_for_deploy_included(
@@ -730,7 +732,9 @@ def test_bonding_validators(bonding_shard, timeouts) -> None:
         )
 
         # Sanity: confirm V4 is in the on-chain bonds map before Phase B.
-        bonds = {b.validator: b.stake for b in v1.last_finalized_block().blockInfo.bonds}
+        bonds = {
+            b.validator: parse_amount(b.stake) for b in v1.last_finalized_block().blockInfo.bonds
+        }
         assert VALIDATOR4_ID.public_hex in bonds, (
             f"Phase B precondition failed: expected V4 bonded after Phase A; "
             f"current bonds: {sorted(bonds)}"
@@ -786,7 +790,7 @@ def test_bonding_validators(bonding_shard, timeouts) -> None:
     )
 
     observer_lfb = observer.last_finalized_block().blockInfo
-    expected_bonds_5 = {b.validator: b.stake for b in observer_lfb.bonds}
+    expected_bonds_5 = {b.validator: parse_amount(b.stake) for b in observer_lfb.bonds}
     assert len(expected_bonds_5) == 5, (
         f"Phase C: observer LFB #{observer_lfb.blockNumber} has "
         f"{len(expected_bonds_5)} bonds, expected 5: "

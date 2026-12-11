@@ -146,11 +146,15 @@ def test_full_suite_option_controls_capability_gated_regressions(monkeypatch):
     for run_all, expect_skip in ((False, True), (True, False)):
 
         class Config:
-            stash = {integration_conftest._NODE_CAPABILITIES: frozenset()}
+            stash = {
+                integration_conftest._NODE_CAPABILITIES: frozenset(),
+                integration_conftest._PROTOCOL_VERSION: 1,
+                integration_conftest._BASE_PROTOCOL_VERSION: 1,
+            }
 
             @staticmethod
             def getoption(name):
-                return {"--run-all-node-capability-tests": run_all}[name]
+                return {"--run-all-node-capability-tests": run_all, "--provider": "docker"}[name]
 
         class Item:
             nodeid = "test_capability_gate.py::test_regression"

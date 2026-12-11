@@ -18,6 +18,7 @@ from f1r3fly.deploy import (
     check_deploy_errored,
     check_deploy_succeeded,
 )
+from f1r3fly.token_amount import parse as parse_amount
 
 from .types import NodeRole
 
@@ -239,7 +240,7 @@ def assert_bonds_map_consistent_across_nodes(
     per_node: dict = {}
     for node in nodes:
         block = _get_block_with_retry(node, block_hash, timeout)
-        per_node[node.name] = {b.validator: b.stake for b in block.blockInfo.bonds}
+        per_node[node.name] = {b.validator: parse_amount(b.stake) for b in block.blockInfo.bonds}
     mismatches = {name: bonds for name, bonds in per_node.items() if bonds != expected_bonds}
     assert not mismatches, (
         f"Bonds map divergence at block {block_hash[:16]}... "
@@ -272,7 +273,8 @@ def assert_block_finalized_on_all_nodes(
     """
     from f1r3fly.client import F1r3flyClientException
 
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
+    not_found = f"Block not found: {block_hash}"
     not_finalized: dict = {}
     while True:
         not_finalized = {}
@@ -298,11 +300,27 @@ def assert_block_finalized_on_all_nodes(
                         "fault_tolerance": None,
                         "transient_error": "received but not added yet",
                     }
+                elif msg == not_found and timeout > 0:
+                    # A node that was paused or is behind does not have the
+                    # block yet. The node's BlockNotFoundError gives exactly
+                    # this text with the requested hash; other errors (a
+                    # malformed hash, for example) are raised at once. While
+                    # time remains, the block is "not finalized yet" on that
+                    # node. At the deadline the node fails the assertion with
+                    # this error. With timeout=0 the error is raised, as before.
+                    not_finalized[node.name] = {
+                        "block_number": None,
+                        "fault_tolerance": None,
+                        "transient_error": msg,
+                    }
                 else:
                     raise
-        if not not_finalized or time.time() >= deadline:
+        remaining = deadline - time.monotonic()
+        if not not_finalized or remaining <= 0:
             break
-        time.sleep(interval)
+        # Do not sleep past the deadline: the last lookup starts at the
+        # deadline at the latest, so the assertion cannot pass after it.
+        time.sleep(min(interval, remaining))
     assert not not_finalized, (
         f"Block {block_hash[:16]}... is not finalized on "
         f"{len(not_finalized)} node(s) after {timeout}s: {not_finalized}"

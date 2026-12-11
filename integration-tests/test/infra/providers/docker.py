@@ -11,23 +11,32 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import tempfile
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
-from ..cleanup import DockerCleanupRegistry
+from ..cleanup import DockerCleanupRegistry, session_patterns
 from ..compose import NODE_LOG_SINK_ARGS, generate_compose
 from ..config import NodeConfig, ResourcePaths, ShardConfig, resolve_node_image
+from ..first_use import confirm_fresh_validators, first_use_enabled, register_fresh_shard
 from ..genesis import generate_genesis
 from ..keys import BOOTSTRAP_NODE_ID
 from ..ports import PortAllocator
 from ..run_outcome import current_test_failed
 from ..timeouts import TimeoutHierarchy
-from ..types import NodeRole, PortMapping, ValidatorIdentity
+from ..types import (
+    DEPLOY_QUEUE_PREFIX,
+    NodeRole,
+    PortMapping,
+    ValidatorIdentity,
+    deploy_queue_key,
+)
 from .base import (
     RetiredLogSnapshot,
     archive_handles,
     archive_root_for,
+    wait_for_deploy_queues,
     wait_for_handles_or_archive,
 )
 
@@ -269,6 +278,27 @@ def _ensure_no_container(name: str, timeout: float = 30.0) -> None:
     )
 
 
+def _archive_containers(names: Sequence[str], archive_dir: Path) -> None:
+    """Write each container's ``docker logs`` to ``archive_dir/<name>.log``.
+
+    For the deploy queues, which log to stdout only.
+    """
+    for name in names:
+        dest = archive_dir / f"{name}.log"
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with dest.open("w") as f:
+                subprocess.run(
+                    ["docker", "logs", name],
+                    stdout=f,
+                    stderr=subprocess.STDOUT,
+                    check=False,
+                    timeout=60,
+                )
+        except Exception as e:
+            logger.warning("archiving %s failed: %s", name, e)
+
+
 def _ensure_network(name: str, timeout: float = 30.0) -> None:
     """Ensure a docker network with ``name`` exists and is daemon-visible.
 
@@ -387,6 +417,9 @@ def _docker_run(run_args: List[str], settle: float = 1.0) -> subprocess.Complete
     )
 
 
+_LOG_READ_BACKOFF = (0.2, 0.4, 0.8, 1.6, 2.0)
+
+
 class DockerNodeHandle:
     """Handle to a Docker container created by DockerProvider."""
 
@@ -407,6 +440,20 @@ class DockerNodeHandle:
         self._volume_name = volume_name
         # per_core_cpu_percent baseline: (mode, data, monotonic_time)
         self._percore_prev: Optional[tuple] = None
+        self._file_logs_seen = False
+
+    def write_first_use(self, filename: str, content: str) -> None:
+        _docker(
+            "exec",
+            self.name,
+            "sh",
+            "-ec",
+            'cd /var/lib/rnode; umask 077; printf "%s" "$2" > "$1.tmp"; mv "$1.tmp" "$1"',
+            "sh",
+            filename,
+            content,
+            check=True,
+        )
 
     @property
     def volume_name(self) -> Optional[str]:
@@ -437,11 +484,9 @@ class DockerNodeHandle:
         return self._identity
 
     # Directory inside every container where the node writes its structured
-    # log. The appender uses filename_prefix "node.log" with rotation, so the
-    # files on disk are "node.log.<date>" (plus gzipped predecessors) — the
-    # unsuffixed name NEVER exists. Reading a fixed "node.log" therefore always
-    # missed and fell through to `docker logs`, whose json buffer is capped by
-    # the daemon: log scans silently saw a truncated tail instead of the run.
+    # log. Older appenders use "node.log.<date>"; the bounded writer renames
+    # "node.log" to a numbered predecessor and opens a new "node.log".
+    # Read the whole uncompressed inventory, not just the live file.
     _LOG_DIR = "/var/lib/rnode/logs"
     _LOG_GLOB = "node.log*"
 
@@ -452,13 +497,16 @@ class DockerNodeHandle:
         )
         if listing.returncode != 0:
             return []
-        return [
+        files = [
             line.strip()
             for line in (listing.stdout or "").splitlines()
             # .gz predecessors are not readable by `cat`; the live file and its
             # uncompressed siblings carry the window diagnostics need.
             if line.strip() and not line.strip().endswith(".gz")
         ]
+        # The bounded writer's live file is always newest, including when it
+        # is empty or its mtime ties a predecessor immediately after rotation.
+        return sorted(files, key=lambda p: Path(p).name == "node.log", reverse=True)
 
     def logs(self, tail: Optional[int] = None) -> str:
         """Return the node's log content.
@@ -467,21 +515,80 @@ class DockerNodeHandle:
         (``NODE_LOG_SINK_ARGS``: ``--log-sink=file``), oldest-first so the result is chronological.
         Falls back to ``docker logs`` (stdout/stderr buffer) only when no log
         file exists — the startup-failure case where the node crashed before
-        the file sink opened.
+        the file sink opened. After a file-logging node exits, copy its files
+        and append stdout/stderr so panic output remains visible.
         """
-        files = self._log_files_newest_first()
-        text = ""
-        if files:
-            result = _docker("exec", self._name, "cat", *reversed(files))
-            if result.returncode == 0:
+        for pause in (0, *_LOG_READ_BACKOFF):
+            time.sleep(pause)
+            files = self._log_files_newest_first()
+            if files:
+                self._file_logs_seen = True
+                result = _docker("exec", self._name, "cat", *reversed(files))
+                if result.returncode != 0:
+                    continue
                 text = result.stdout or ""
-        if not text:
-            fallback = _docker("logs", self._name)
-            text = (fallback.stdout or "") + (fallback.stderr or "")
+            elif self._file_logs_seen:
+                # A missing inventory after the file sink opened is a read
+                # failure, not permission to change to a different log stream.
+                continue
+            elif self.exit_code() is not None:
+                # Exec cannot list a stopped container's files; that is not
+                # evidence the file sink never opened.
+                text = self._stopped_logs(require_files=False)
+                break
+            else:
+                fallback = _docker("logs", self._name)
+                if fallback.returncode != 0:
+                    continue
+                text = (fallback.stdout or "") + (fallback.stderr or "")
+            # Rotation can rename node.log AFTER ls but BEFORE cat: cat then
+            # succeeds on the fresh file alone, and the read silently drops the
+            # renamed file. Verify even a successful/empty read, including the
+            # first rotation (where the live path still exists and cat reports
+            # no error).
+            if files == self._log_files_newest_first():
+                break
+        else:
+            if self.exit_code() is not None:
+                text = self._stopped_logs(require_files=self._file_logs_seen)
+            else:
+                raise RuntimeError(f"Could not read a stable log inventory for {self._name}")
         if tail:
             lines = text.splitlines()
             text = "\n".join(lines[-tail:])
         return text
+
+    def _stopped_logs(self, require_files: bool) -> str:
+        """Keep the file prefix and append crash output from a stopped container.
+
+        Docker exec cannot run after exit. Docker cp still reads the files.
+        Panic output goes to stderr independently of the node's configured
+        file sink; Docker's timestamps place it in the log scan window. With
+        ``require_files`` unset, a container whose log directory does not
+        exist (it exited before opening the file sink) yields its stdout/stderr
+        alone; any other copy failure is an error.
+        """
+        with tempfile.TemporaryDirectory(prefix="node-stopped-logs-") as directory:
+            copied = _docker("cp", f"{self._name}:{self._LOG_DIR}/.", directory)
+            never_opened = not require_files and "Could not find the file" in (copied.stderr or "")
+            if copied.returncode != 0 and not never_opened:
+                raise RuntimeError(
+                    f"Could not copy file logs from stopped container {self._name}: "
+                    f"{(copied.stderr or '').strip()}"
+                )
+            files = [p for p in Path(directory).glob(self._LOG_GLOB) if not p.name.endswith(".gz")]
+            if not files and require_files:
+                raise RuntimeError(f"No file logs copied from stopped container {self._name}")
+            # Match ls -t's mtime order and filename tie-break, with node.log
+            # always newest, just as in _log_files_newest_first.
+            files.sort(key=lambda p: p.name)
+            files.sort(key=lambda p: p.stat().st_mtime_ns, reverse=True)
+            files.sort(key=lambda p: p.name == "node.log", reverse=True)
+            text = "".join(p.read_text(errors="replace") for p in reversed(files))
+        crash = _docker("logs", "--timestamps", self._name, check=True)
+        if text and not text.endswith("\n"):
+            text += "\n"
+        return text + (crash.stdout or "") + (crash.stderr or "")
 
     def archive_log(self, dest_path: Path) -> None:
         """Persist the node's complete log to ``dest_path``.
@@ -533,6 +640,40 @@ class DockerNodeHandle:
         if result.returncode != 0:
             return False
         return (result.stdout or "").strip() == "running"
+
+    def p2p_address(self) -> Tuple[str, int]:
+        return ("127.0.0.1", self._ports.protocol)
+
+    def tls_certificate(self) -> bytes:
+        result = subprocess.run(
+            ["docker", "exec", self._name, "cat", "/var/lib/rnode/node.certificate.pem"],
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        if result.returncode != 0:
+            stderr = (result.stderr or b"").decode("utf-8", errors="replace").strip()
+            raise RuntimeError(
+                f"reading the TLS certificate of {self._name} failed "
+                f"(rc={result.returncode}): {stderr}"
+            )
+        return result.stdout
+
+    @property
+    def p2p_reply_host(self) -> str:
+        # The host is reachable from a container at its network's gateway
+        # only with native Linux Docker networking.
+        result = _docker(
+            "network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}} {{end}}", self._network
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"docker network inspect {self._network} failed: {(result.stderr or '').strip()}"
+            )
+        gateways = (result.stdout or "").split()
+        if not gateways:
+            raise RuntimeError(f"docker network {self._network} has no IPAM gateway")
+        return gateways[0]
 
     def restart(self) -> None:
         _docker("restart", self._name, check=True)
@@ -646,7 +787,9 @@ class DockerNodeHandle:
         _docker("rm", "-f", self._name)
 
     @classmethod
-    def from_container(cls, container_name: str) -> "DockerNodeHandle":
+    def from_container(
+        cls, container_name: str, client_container: Optional[str] = None
+    ) -> "DockerNodeHandle":
         """Build a handle for an already-running container by inspecting it.
 
         Used by :py:meth:`DockerProvider.adopt_session` to wrap containers
@@ -656,6 +799,8 @@ class DockerNodeHandle:
 
         Role is derived from the container name suffix:
         ``rnode.test.{session_id}.{role}`` → role (``boot``/``validator{N}``/``readonly``).
+        ``client_container``, when set, is the deploy queue that serves this
+        node's client ports (gRPC external and HTTP).
         """
         # Verify the container exists
         check = _docker("inspect", "-f", "{{.State.Status}}", container_name)
@@ -684,7 +829,7 @@ class DockerNodeHandle:
             raise ValueError(f"unrecognized role suffix {role_suffix!r} in {container_name!r}")
 
         # Port mapping: inspect each internal port
-        ports = _inspect_port_mapping(container_name)
+        ports = _inspect_port_mapping(container_name, client_container)
 
         # Network name: first network attached (we expect exactly one)
         net_result = _docker(
@@ -711,16 +856,25 @@ class DockerNodeHandle:
         )
 
 
-def _inspect_port_mapping(container_name: str) -> PortMapping:
-    """Read the host ports that map to each internal 40400-40405 port."""
+def _inspect_port_mapping(
+    container_name: str, client_container: Optional[str] = None
+) -> PortMapping:
+    """Read the host ports that map to each internal 40400-40405 port.
+
+    With ``client_container``, the client ports (40401, 40403) come from that
+    container, the deploy queue in front of this node.
+    """
     internal_ports = (40400, 40401, 40402, 40403, 40404, 40405)
     host_ports: Dict[int, int] = {}
     for iport in internal_ports:
-        result = _docker("port", container_name, f"{iport}/tcp")
+        source = (
+            client_container if client_container and iport in (40401, 40403) else container_name
+        )
+        result = _docker("port", source, f"{iport}/tcp")
         line = (result.stdout or "").strip().splitlines()
         if not line:
             raise ValueError(
-                f"container {container_name!r} has no host mapping for "
+                f"container {source!r} has no host mapping for "
                 f"internal port {iport} — was it started by this framework?"
             )
         # Format: "0.0.0.0:41234"  (may include IPv6 line; take IPv4)
@@ -776,6 +930,9 @@ class DockerProvider:
         self._shard_counter = 0
         self._active_handles: list = []
         self._retired_log_snapshots: List[RetiredLogSnapshot] = []
+        # Deploy queue containers by compose project. They are not nodes, so
+        # they have no handles; teardown archives and removes them by name.
+        self._shard_queues: Dict[str, List[str]] = {}
 
     @property
     def session_id(self) -> str:
@@ -784,6 +941,10 @@ class DockerProvider:
     @property
     def keep_running(self) -> bool:
         return self._registry.keep_running
+
+    @property
+    def node_logs_available(self) -> bool:
+        return True
 
     @property
     def keep_on_failure(self) -> bool:
@@ -884,6 +1045,11 @@ class DockerProvider:
         # "No such container" on the next compose up).
         project_name = f"test-{shard_scope}"
 
+        if first_use_enabled():
+            existing = set(_docker("volume", "ls", "-q", check=True).stdout.splitlines())
+            if any(f"{project_name}_{role}-data" in existing for role in roles):
+                raise RuntimeError("First-use requires fresh shard volumes")
+
         # Start all services. Retry on Docker-on-Mac transient network race
         # (network just created but daemon reports "not found" when attaching
         # the first container) — clean up the partial state and try again.
@@ -950,19 +1116,46 @@ class DockerProvider:
                 )
             )
 
+        queues = (
+            [
+                f"rnode.test.{shard_scope}.{deploy_queue_key(idx + 1)}"
+                for idx in range(len(config.bonds))
+            ]
+            if config.deploy_queue
+            else []
+        )
+        archive_dir = self._archive_dir / f"shard{self._shard_counter}"
+
+        register_fresh_shard(handles)
         # Wait for all nodes to reach Running state
         if wait_running:
             wait_for_handles_or_archive(
                 handles,
-                self._archive_dir / f"shard{self._shard_counter}",
+                archive_dir,
                 self._timeouts.node_startup,
+                protocol_version=self._paths.protocol_version,
             )
+            try:
+                confirm_fresh_validators(boot_handle, handles[1:])
+                wait_for_deploy_queues(
+                    [
+                        f"http://{h.grpc_host}:{h.ports.http}/queue/status"
+                        for h in handles
+                        if queues and h.role == NodeRole.VALIDATOR
+                    ],
+                    self._timeouts.node_startup,
+                )
+            except Exception:
+                archive_handles(handles, archive_dir)
+                _archive_containers(queues, archive_dir)
+                raise
 
         # Store compose path for teardown, keyed per shard: keying by
         # session let a second live shard overwrite the first's record,
         # orphaning its compose project at teardown.
         self._compose_files = getattr(self, "_compose_files", {})
         self._compose_files[project_name] = (compose_path, project_name, genesis_dir)
+        self._shard_queues[project_name] = queues
 
         self._active_handles.extend(handles)
         logger.info(
@@ -983,12 +1176,14 @@ class DockerProvider:
         ``add_joiner`` / ``add_observer``.
         """
         for h in handles:
+            read_error = None
             try:
                 snapshot_text = h.logs()
-            except Exception:
+            except Exception as exc:
                 snapshot_text = ""
+                read_error = str(exc)
             self._retired_log_snapshots.append(
-                RetiredLogSnapshot(name=h.name, log_text=snapshot_text)
+                RetiredLogSnapshot(name=h.name, log_text=snapshot_text, read_error=read_error)
             )
             if h in self._active_handles:
                 self._active_handles.remove(h)
@@ -1011,9 +1206,11 @@ class DockerProvider:
             else f"{self._session_id}-s{self._shard_counter}"
         )
         ordinal = scope.rsplit("-s", 1)[-1]
-        archive_handles(handles, self._archive_dir / f"shard{ordinal}")
-
         shard_key = f"test-{scope}"
+        queues = self._shard_queues.pop(shard_key, [])
+        archive_handles(handles, self._archive_dir / f"shard{ordinal}")
+        _archive_containers(queues, self._archive_dir / f"shard{ordinal}")
+
         compose_files = getattr(self, "_compose_files", {})
         try:
             if shard_key in compose_files:
@@ -1035,6 +1232,8 @@ class DockerProvider:
             # miss. Idempotent for containers compose already removed.
             for handle in handles:
                 _ensure_no_container(handle.name)
+            for queue in queues:
+                _ensure_no_container(queue)
         finally:
             # Hand the port blocks back even when teardown raises midway
             # — a block whose container survived stays bind-probe busy,
@@ -1184,6 +1383,7 @@ class DockerProvider:
                 [handle],
                 self._archive_dir,
                 self._timeouts.node_startup,
+                protocol_version=self._paths.protocol_version,
             )
 
         self._active_handles.append(handle)
@@ -1207,12 +1407,19 @@ class DockerProvider:
         network_name = handle.network_name
         ports = handle.ports
 
+        # Establish the continuing file-log source while exec is available;
+        # the replacement can exit before its first log read.
+        handle.logs()
         handle.stop()
         # Snapshot the stopped container's logs before _ensure_no_container
         # removes it. The new container reuses the same name, so its
         # destroy_standalone archive would write to the same dest path —
         # use a `.pre-recreate.log` suffix to keep both runs distinct.
         handle.archive_log(self._archive_dir / f"{container_name}.pre-recreate.log")
+        original_snapshot = RetiredLogSnapshot(name=container_name, log_text=handle.logs())
+        self._retired_log_snapshots.append(original_snapshot)
+        if handle in self._active_handles:
+            self._active_handles.remove(handle)
         _ensure_no_container(container_name)
         _ensure_network(network_name)
 
@@ -1282,19 +1489,46 @@ class DockerProvider:
             role=NodeRole.STANDALONE,
             volume_name=volume_name,
         )
+        # The data volume and file-log prefix survive container recreation.
+        new_handle._file_logs_seen = handle._file_logs_seen
+        self._active_handles.append(new_handle)
+        # The replacement owns the continuing file stream after handoff.
+        # Until then, failures must leave the original evidence scannable.
+        self._retired_log_snapshots[:] = [
+            snapshot
+            for snapshot in self._retired_log_snapshots
+            if snapshot is not original_snapshot
+        ]
 
         if wait_running:
             wait_for_handles_or_archive(
                 [new_handle],
                 self._archive_dir,
                 self._timeouts.node_startup,
+                protocol_version=self._paths.protocol_version,
             )
 
         return new_handle
 
     def destroy_standalone(self, handle: DockerNodeHandle) -> None:
-        if handle in self._active_handles:
-            self._active_handles.remove(handle)
+        # A failed recreation can leave the caller holding the original
+        # handle, while Docker operations by name address the replacement.
+        for active in self._active_handles:
+            if active.name == handle.name:
+                handle = active
+                self._active_handles.remove(handle)
+                read_error = None
+                try:
+                    snapshot_text = handle.logs()
+                except Exception as exc:
+                    snapshot_text = ""
+                    read_error = str(exc)
+                self._retired_log_snapshots.append(
+                    RetiredLogSnapshot(
+                        name=handle.name, log_text=snapshot_text, read_error=read_error
+                    )
+                )
+                break
         if self.keep_running:
             logger.info("Standalone %s kept running (--keep-running)", handle.name)
             return
@@ -1413,6 +1647,11 @@ class DockerProvider:
             *cmd,
         ]
 
+        if (
+            getattr(bootstrap_handle, "fresh_shard_signers", None)
+            and volume_name in _docker("volume", "ls", "-q", check=True).stdout.splitlines()
+        ):
+            raise RuntimeError("First-use requires a fresh joiner volume")
         _docker("volume", "create", volume_name)
         self._registry.register_volume(volume_name)
 
@@ -1433,14 +1672,19 @@ class DockerProvider:
             volume_name=volume_name,
         )
 
+        self._active_handles.append(handle)
+        signers = getattr(bootstrap_handle, "fresh_shard_signers", None)
+        if signers is not None:
+            signers.register(handle)
+
         if wait_running:
             wait_for_handles_or_archive(
                 [handle],
                 self._archive_dir,
                 self._timeouts.node_startup,
+                protocol_version=self._paths.protocol_version,
             )
-
-        self._active_handles.append(handle)
+            confirm_fresh_validators(bootstrap_handle, [handle])
         return handle
 
     def remove_node(self, handle: DockerNodeHandle) -> None:
@@ -1450,12 +1694,14 @@ class DockerProvider:
         # destroy its container/volume, so the autouse log scanner
         # still sees whatever the transient node emitted before its
         # handle was detached.
+        read_error = None
         try:
             snapshot_text = handle.logs()
-        except Exception:
+        except Exception as exc:
             snapshot_text = ""
+            read_error = str(exc)
         self._retired_log_snapshots.append(
-            RetiredLogSnapshot(name=handle.name, log_text=snapshot_text)
+            RetiredLogSnapshot(name=handle.name, log_text=snapshot_text, read_error=read_error)
         )
         if self.keep_running:
             logger.info("Node %s kept running (--keep-running)", handle.name)
@@ -1495,25 +1741,42 @@ class DockerProvider:
     def adopt_session(self, session_id: str) -> List[DockerNodeHandle]:
         """Find and wrap containers from a previous session.
 
-        Scans ``docker ps -a --filter name=rnode.test.{session_id}.``,
-        builds a ``DockerNodeHandle`` per container, and returns them
-        in canonical role order (bootstrap, validator1..N, readonly).
+        Adopts the running containers of one shard of the session — names
+        ``rnode.test.<session_id>-s<n>.*`` (or a standalone's
+        ``rnode.test.<session_id>.*``) — and returns them in canonical role
+        order (bootstrap, validator1..N, readonly). ``session_id`` may be a
+        shard scope (``<session_id>-s<n>``); it must be when the session
+        has more than one running shard.
         """
-        prefix = f"rnode.test.{session_id}."
+        container_re = session_patterns(session_id).container
         # Only adopt running containers — stopped ones can't serve requests.
-        result = _docker("ps", "--filter", f"name={prefix}", "--format", "{{.Names}}")
+        result = _docker(
+            "ps", "--filter", f"name=rnode.test.{session_id}", "--format", "{{.Names}}"
+        )
         if result.returncode != 0:
             raise RuntimeError(
                 f"docker ps failed while adopting session {session_id!r}: {result.stderr.strip()}"
             )
-        names = sorted((result.stdout or "").strip().splitlines())
-        if not names:
+        by_scope: Dict[str, List[str]] = {}
+        for name in (result.stdout or "").strip().splitlines():
+            match = container_re.match(name)
+            if match:
+                by_scope.setdefault(match.group("scope"), []).append(name)
+        if not by_scope:
             raise ValueError(
                 f"no running containers found for session_id={session_id!r}. "
-                f"Expected names matching {prefix}* (was the session torn down?)"
+                f"Expected names matching {container_re.pattern} (was the session torn down?)"
             )
+        if len(by_scope) > 1:
+            raise ValueError(
+                f"session_id={session_id!r} has {len(by_scope)} running shards "
+                f"({', '.join(sorted(by_scope))}); pass one of them as --session-id"
+            )
+        (names,) = by_scope.values()
 
-        # Sort so bootstrap comes first, then validators by number, then readonly.
+        # Bootstrap first, then validators by number, then readonly. Deploy
+        # queues are not nodes: a validator behind one takes its client ports
+        # from the queue.
         def _sort_key(name: str) -> tuple:
             suffix = name.rsplit(".", 1)[-1]
             if suffix == "boot":
@@ -1527,8 +1790,20 @@ class DockerProvider:
                 return (2, 0)
             return (3, 0)
 
-        names.sort(key=_sort_key)
-        handles = [DockerNodeHandle.from_container(n) for n in names]
+        queues = {n for n in names if n.rsplit(".", 1)[-1].startswith(DEPLOY_QUEUE_PREFIX)}
+        nodes = sorted((n for n in names if n not in queues), key=_sort_key)
+
+        def _queue_for(name: str) -> Optional[str]:
+            scope, suffix = name.rsplit(".", 1)
+            slot = suffix[len("validator") :]
+            if not suffix.startswith("validator") or not slot.isdigit():
+                return None
+            queue = f"{scope}.{deploy_queue_key(int(slot))}"
+            return queue if queue in queues else None
+
+        handles = [
+            DockerNodeHandle.from_container(n, client_container=_queue_for(n)) for n in nodes
+        ]
         self._active_handles.extend(handles)
         logger.info(
             "Adopted shard for session %s: %d nodes (%s)",

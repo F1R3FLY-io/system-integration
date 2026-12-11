@@ -41,6 +41,7 @@ from typing import List, Tuple
 
 import pytest
 from f1r3fly.client import F1r3flyClientException
+from f1r3fly.token_amount import parse as parse_amount
 
 from ...infra.assertions import assert_bonds_map_consistent_across_nodes
 from ...infra.config import ShardConfig
@@ -50,6 +51,7 @@ from ...infra.keys import (
     VALIDATOR3_ID,
     VALIDATOR4_ID,
 )
+from ...infra.node import MAX_PHLO_LIMIT
 from ...infra.polling import wait_for_block_visible
 from ...infra.shard import Shard
 
@@ -84,7 +86,7 @@ def _propose_with_filler(node, identity, label: str) -> str:
     node.deploy_string(
         f'@"filler-{label}"!(0)',
         identity.private_key(),
-        phlo_limit=100_000_000,
+        phlo_limit=MAX_PHLO_LIMIT,
         phlo_price=1,
     )
     return node.propose()
@@ -127,7 +129,7 @@ def _concurrent_propose_round(
             node.deploy_string(
                 f'@"round-{round_idx}-prop-{idx}"!({round_idx})',
                 identity.private_key(),
-                phlo_limit=100_000_000,
+                phlo_limit=MAX_PHLO_LIMIT,
                 phlo_price=1,
             )
             barrier.wait(timeout=max(0, deadline - time.monotonic()))
@@ -273,7 +275,7 @@ def test_joiner_self_proposes_at_epoch_boundary(provider, timeouts) -> None:
             rho_file_path="resources/wallets/bond.rho",
             private_key=VALIDATOR4_ID.private_key(),
             substitutions={"%AMOUNT": str(_BOND_AMOUNT)},
-            phlo_limit=100_000_000,
+            phlo_limit=MAX_PHLO_LIMIT,
             phlo_price=1,
         )
         b4 = v1.propose()
@@ -292,7 +294,7 @@ def test_joiner_self_proposes_at_epoch_boundary(provider, timeouts) -> None:
         # suite's boundary handling; soak preflight 31919610258 failed here
         # by demanding bonds_4 unconditionally). Pin whichever side b4
         # actually shows, then require ALL nodes to agree on that exact map.
-        b4_bonds = {b.validator: b.stake for b in b4_info.bonds}
+        b4_bonds = {b.validator: parse_amount(b.stake) for b in b4_info.bonds}
         assert b4_bonds in (bonds_3, bonds_4), (
             f"Bond block #4 bonds map matches neither transition side:\n"
             f"  got:      {sorted(b4_bonds)}\n"
@@ -310,7 +312,7 @@ def test_joiner_self_proposes_at_epoch_boundary(provider, timeouts) -> None:
         b5 = _propose_with_filler(v1, VALIDATOR1_ID, "post-boundary")
         for n in (v2, v3, joiner, ro):
             wait_for_block_visible(n, b5, t)
-        b5_bonds = {b.validator: b.stake for b in _expect(v1, b5).bonds}
+        b5_bonds = {b.validator: parse_amount(b.stake) for b in _expect(v1, b5).bonds}
         assert b5_bonds in (bonds_3, bonds_4), (
             f"Block #5 bonds map matches neither transition side:\n"
             f"  got:      {sorted(b5_bonds)}\n"
@@ -395,7 +397,7 @@ def test_joiner_self_proposes_at_epoch_boundary(provider, timeouts) -> None:
                 joiner.deploy_string(
                     f'@"v4-prop-{i}"!({i})',
                     VALIDATOR4_ID.private_key(),
-                    phlo_limit=100_000_000,
+                    phlo_limit=MAX_PHLO_LIMIT,
                     phlo_price=1,
                 )
                 vb = joiner.propose()

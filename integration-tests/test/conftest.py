@@ -6,12 +6,14 @@ All infrastructure logic lives in infra/ modules.
 
 from __future__ import annotations
 
-import itertools
 import logging
 import os
 import time
 import uuid
 from collections.abc import Iterator
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
 
 # Disable gRPC's pthread_atfork handlers before the gRPC C-core loads (pulled in
 # transitively by the .infra imports below via pyf1r3fly.client). The test
@@ -26,6 +28,7 @@ import pytest  # type: ignore[import-not-found]
 
 from .infra.cleanup import DockerCleanupRegistry
 from .infra.config import NodeConf, ResourcePaths, ShardConfig, TimeoutConfig
+from .infra.inventory import InventoryError, ShardInventory
 from .infra.keys import VALIDATOR1_ID, VALIDATOR2_ID, VALIDATOR3_ID
 from .infra.node import Node
 from .infra.node_capabilities import (
@@ -34,6 +37,12 @@ from .infra.node_capabilities import (
     validate_node_capabilities,
 )
 from .infra.ports import PortAllocator
+from .infra.protocol import (
+    PROTOCOL_VERSION_ENV,
+    activation_warning_summary,
+    configured_protocol_version,
+    parse_protocol_version,
+)
 from .infra.providers.docker import DockerProvider
 from .infra.shard import Shard
 from .infra.timeouts import TimeoutHierarchy
@@ -41,6 +50,10 @@ from .infra.timeouts import TimeoutHierarchy
 # ── Hooks ────────────────────────────────────────────────────────────
 
 _NODE_CAPABILITIES = pytest.StashKey[frozenset[str]]()
+_PROTOCOL_VERSION = pytest.StashKey[int]()
+# The protocol conf/rust.conf sets. A test without a ``protocol_version``
+# marker is written for it: the shared suite runs on the base configs.
+_BASE_PROTOCOL_VERSION = pytest.StashKey[int]()
 
 
 def pytest_addoption(parser):
@@ -140,11 +153,22 @@ def pytest_addoption(parser):
         "--provider",
         action="store",
         default="docker",
-        choices=["docker", "subprocess"],
+        choices=["docker", "subprocess", "remote"],
         help="Infrastructure backend: 'docker' (default) spawns nodes as "
         "containers; 'subprocess' spawns the locally-built node binary "
         "directly on the host (set F1R3FLY_NODE_BINARY or build "
-        "services/f1r3node-rust first).",
+        "services/f1r3node-rust first); 'remote' adopts an existing shard "
+        "described by --inventory and never starts, stops or changes a node "
+        "(requires --skip-setup --session-id <inventory shard>).",
+    )
+    group.addoption(
+        "--inventory",
+        action="store",
+        default=None,
+        metavar="PATH",
+        help="YAML inventory of the existing shard for --provider=remote: its "
+        "nodes' addresses and roles, and the funded deployer keys that sign "
+        "load deploys. Format in integration-tests/test/infra/inventory.py.",
     )
     group.addoption(
         "--node-capability",
@@ -154,6 +178,19 @@ def pytest_addoption(parser):
         help="Declare a capability implemented by the node under test. Repeat "
         "for multiple capabilities; capability-gated regressions skip unless "
         "all of their requirements are declared.",
+    )
+    group.addoption(
+        "--protocol-version",
+        action="store",
+        default=None,
+        metavar="N",
+        help="Casper protocol version the session's nodes run, set at genesis. "
+        f"Default: ${PROTOCOL_VERSION_ENV}, else the version conf/rust.conf sets. "
+        "Another version runs the nodes from per-session copies of the node "
+        "configs with only protocol-version changed. Each node must report the "
+        "version when it starts, or the test fails. Tests written for another "
+        "protocol (the protocol_version marker; unmarked tests are protocol 1) "
+        "are deselected.",
     )
     group.addoption(
         "--run-all-node-capability-tests",
@@ -172,8 +209,25 @@ def pytest_configure(config):
             "The session ID is printed by a prior `shardctl test --keep-running` run."
         )
 
+    remote = config.getoption("--provider") == "remote"
+    if remote and not (config.getoption("--inventory") and config.getoption("--skip-setup")):
+        raise pytest.UsageError(
+            "--provider=remote adopts an existing shard: it requires --inventory <path> "
+            "and --skip-setup --session-id <the inventory's shard>."
+        )
+    if config.getoption("--inventory") and not remote:
+        raise pytest.UsageError("--inventory applies only to --provider=remote.")
+
     if config.getoption("--readonly-history-blocks") <= 0:
         raise pytest.UsageError("--readonly-history-blocks must be a positive integer")
+
+    try:
+        config.stash[_BASE_PROTOCOL_VERSION] = _base_protocol_version()
+        config.stash[_PROTOCOL_VERSION] = _session_protocol_version(
+            config, config.stash[_BASE_PROTOCOL_VERSION]
+        )
+    except (OSError, ValueError) as exc:
+        raise pytest.UsageError(str(exc)) from exc
 
     try:
         config.stash[_NODE_CAPABILITIES] = validate_node_capabilities(
@@ -182,33 +236,90 @@ def pytest_configure(config):
     except ValueError as exc:
         raise pytest.UsageError(str(exc)) from exc
 
-    config.addinivalue_line(
-        "markers",
-        "allow_forbidden_patterns(*keys): exempt this test from named "
-        "FORBIDDEN_PATTERNS keys (e.g. 'RecordingInvalidBlock'). Use only "
-        "when the test legitimately produces the pattern as part of its "
-        "verification. See infra/log_events.py for the pattern set.",
-    )
-    config.addinivalue_line(
-        "markers",
-        "isolated_shard: order this test before tests that use the "
-        "session-scoped shared shard so both shards are not up at once. "
-        "Best-effort resource ordering only — correctness never depends "
-        "on it (isolated suites own dedicated shards).",
-    )
+
+def _base_protocol_version() -> int:
+    """The protocol version the base shard config (conf/rust.conf) sets."""
+    rust_conf = Path(__file__).resolve().parents[2] / "conf" / "rust.conf"
+    return configured_protocol_version(rust_conf.read_text(encoding="utf-8"), str(rust_conf))
+
+
+def _session_protocol_version(config, base: int) -> int:
+    """``--protocol-version``, else ``$F1R3FLY_PROTOCOL_VERSION``, else
+    ``base``."""
+    option = config.getoption("--protocol-version")
+    if option is not None:
+        return parse_protocol_version(option, "--protocol-version")
+    env = os.environ.get(PROTOCOL_VERSION_ENV)
+    if env:
+        return parse_protocol_version(env, PROTOCOL_VERSION_ENV)
+    return base
+
+
+def _written_for(item, base: int) -> frozenset[int]:
+    """The protocol versions a test is written for: its ``protocol_version``
+    marker, else ``base``."""
+    markers = tuple(item.iter_markers("protocol_version"))
+    if not markers:
+        return frozenset({base})
+    versions = set()
+    for marker in markers:
+        if marker.kwargs or not marker.args:
+            raise pytest.UsageError(
+                f"{item.nodeid}: protocol_version takes one or more version numbers"
+            )
+        for version in marker.args:
+            if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+                raise pytest.UsageError(
+                    f"{item.nodeid}: protocol_version takes positive integers, got {version!r}"
+                )
+            versions.add(version)
+    return frozenset(versions)
+
+
+def _opted_in(item) -> bool:
+    for marker in item.iter_markers("opt_in"):
+        env_var, *rest = marker.args
+        value = rest[0] if rest else marker.kwargs.get("value")
+        actual = os.environ.get(env_var)
+        if not (actual == value if value is not None else actual):
+            return False
+    return True
 
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
-    """Order isolated shards first and gate node-capability regressions.
+    """Deselect opt-in tests and tests written for another protocol, order
+    isolated shards first and gate node-capability regressions.
+
+    Selection by protocol deselects and never skips: the soak preflight
+    fails any run that skips a test.
 
     ``trylast`` so this runs after other plugins' collection hooks and
     the isolated-first ordering is not silently undone by them.
     """
+    protocol = config.stash[_PROTOCOL_VERSION]
+    base = config.stash[_BASE_PROTOCOL_VERSION]
+
+    def selected(item) -> bool:
+        return _opted_in(item) and protocol in _written_for(item, base)
+
+    deselected = [item for item in items if not selected(item)]
+    if deselected:
+        items[:] = [item for item in items if selected(item)]
+        config.hook.pytest_deselected(items=deselected)
+
     isolated = [item for item in items if tuple(item.iter_markers("isolated_shard"))]
     if isolated:
         isolated_set = set(isolated)
         items[:] = isolated + [item for item in items if item not in isolated_set]
+
+    if config.getoption("--provider") == "remote":
+        not_remote = pytest.mark.skip(
+            reason="not marked remote_shard: unsafe against an adopted shard"
+        )
+        for item in items:
+            if not tuple(item.iter_markers("remote_shard")):
+                item.add_marker(not_remote)
 
     available = config.stash[_NODE_CAPABILITIES]
     run_all = config.getoption("--run-all-node-capability-tests")
@@ -249,6 +360,9 @@ def _stale_cleanup_for_provider(provider_choice: str) -> None:
         from .infra.providers.subprocess import SubprocessProvider
 
         SubprocessProvider.cleanup_stale_sessions()
+    elif provider_choice == "remote":
+        # An adopted shard is never the harness's to clean up.
+        pass
     else:
         # Unknown provider — silently skip rather than crash session start.
         pass
@@ -315,8 +429,14 @@ def node_conf() -> NodeConf:
 
 
 @pytest.fixture(scope="session")
-def resource_paths() -> ResourcePaths:
-    return ResourcePaths.resolve()
+def protocol_version(request) -> int:
+    """Casper protocol version the session's nodes run."""
+    return request.config.stash[_PROTOCOL_VERSION]
+
+
+@pytest.fixture(scope="session")
+def resource_paths(protocol_version) -> ResourcePaths:
+    return ResourcePaths.resolve(protocol_version)
 
 
 @pytest.fixture(scope="session")
@@ -326,7 +446,19 @@ def readonly_history_blocks(request) -> int:
 
 
 @pytest.fixture(scope="session")
-def provider(request, port_allocator, session_id, timeouts, resource_paths):
+def remote_inventory(request) -> Optional[ShardInventory]:
+    """The adopted shard's inventory under ``--provider=remote``, else None."""
+    path = request.config.getoption("--inventory")
+    if path is None:
+        return None
+    try:
+        return ShardInventory.load(Path(path))
+    except InventoryError as exc:
+        raise pytest.UsageError(str(exc)) from exc
+
+
+@pytest.fixture(scope="session")
+def provider(request, port_allocator, session_id, timeouts, resource_paths, remote_inventory):
     """Construct the chosen Provider (Docker or Subprocess).
 
     Each provider owns its own resource lifecycle. For Docker, a
@@ -375,6 +507,10 @@ def provider(request, port_allocator, session_id, timeouts, resource_paths):
             timeouts=timeouts,
             paths=resource_paths,
         )
+    elif choice == "remote":
+        from .infra.providers.remote import RemoteProvider
+
+        prov = RemoteProvider(remote_inventory)
     else:
         raise pytest.UsageError(f"unknown --provider: {choice!r}")
 
@@ -386,7 +522,7 @@ def provider(request, port_allocator, session_id, timeouts, resource_paths):
 
 
 @pytest.fixture(scope="session")
-def shared_shard(request, provider, timeouts) -> Iterator[Shard]:
+def shared_shard(request, provider, timeouts, protocol_version) -> Iterator[Shard]:
     """Session-scoped 3-validator shard (boot + v1 + v2 + v3).
 
     Used by tests that need a pre-running shard. Tests that modify
@@ -432,7 +568,7 @@ def shared_shard(request, provider, timeouts) -> Iterator[Shard]:
     if request.config.getoption("--skip-setup"):
         adopted_id = request.config.getoption("--session-id")
         handles = provider.adopt_session(adopted_id)
-        shard = Shard.from_handles(provider, handles, config, timeouts)
+        shard = Shard.from_handles(provider, handles, config, timeouts, protocol_version)
         yield shard
         shard.destroy()  # no-op for adopted shards
         return
@@ -679,19 +815,12 @@ def _custom_shard_cascade_guard(request):
 
 # Cross-test log-scan bookkeeping (per pytest process; each xdist worker
 # owns its provider, so plain module globals are correct). Keyed by node
-# name: how many log lines earlier per-test scans have already judged,
-# and the allowance set of the last test that judged them. Consumed (and
-# removed) by the retired-snapshot scan so a reused node name after a
-# shard teardown starts fresh.
-_scanned_log_offsets: dict = {}
+# name: the time of the last log record earlier per-test scans have
+# already judged, and the allowance set of the last test that judged it.
+# Consumed (and removed) by the retired-snapshot scan so a reused node
+# name after a shard teardown starts fresh.
+_judged_through: dict = {}
 _last_scan_allowances: dict = {}
-
-
-def _count_lines(lines, counter):
-    """Yield ``lines`` unchanged while tallying them into ``counter[0]``."""
-    for line in lines:
-        counter[0] += 1
-        yield line
 
 
 @pytest.fixture(autouse=True)
@@ -717,34 +846,41 @@ def check_node_logs_after_test(request, provider):
     Provider-agnostic: works with Docker, Subprocess, K8s, or any
     future provider that implements the NodeHandle protocol.
 
-    Per-test offset: the node log is cumulative and ``shared_shard`` is
+    Per-test window: the node log is cumulative and ``shared_shard`` is
     session-scoped, so a forbidden pattern produced by one test — even a
     test that legitimately opts out via ``allow_forbidden_patterns`` —
     would otherwise re-trip every later test that inherits the same log.
-    Snapshot each active node's current log line-count BEFORE the test
-    runs and scan only the lines added during the test at teardown.
+    Only records logged after the test started are scanned. The window is
+    keyed by record timestamps, not line counts: the node rotates its log
+    file, and a line count taken while a rotation renamed the file left
+    the window open over earlier tests' lines.
     """
-    start_offsets = {}
-    try:
-        for handle in provider.active_handles:
-            try:
-                il = getattr(handle, "iter_log_lines", None)
-                start_offsets[handle.name] = (
-                    sum(1 for _ in il()) if il is not None else len(handle.logs().splitlines())
-                )
-            except Exception:
-                start_offsets[handle.name] = 0
-    except Exception:
-        pass
+    if not provider.node_logs_available:
+        yield
+        logging.warning(
+            "Node logs are not readable through the %s; the forbidden-pattern "
+            "scan for %s must run on the node hosts.",
+            type(provider).__name__,
+            request.node.nodeid,
+        )
+        return
 
-    yield
-
+    retired_before_test = {
+        id(snapshot) for snapshot in getattr(provider, "retired_log_snapshots", [])
+    }
+    active_at_setup = {handle.name for handle in getattr(provider, "active_handles", [])}
     from .infra.log_events import (
+        LogWindow,
         format_errors,
+        judged_before,
         record_scanned,
         scan_lines_for_forbidden,
         scan_retired_snapshot,
     )
+
+    window_opened = judged_before(datetime.now(timezone.utc))
+
+    yield
 
     # Collect opt-out keys from this test's markers.
     allowed = frozenset()
@@ -752,6 +888,7 @@ def check_node_logs_after_test(request, provider):
         allowed = allowed | frozenset(marker.args)
 
     forbidden: list = []
+    scan_errors: list = []
 
     # Scan logs from retired nodes FIRST — transient nodes detached during
     # this test (e.g., observers attached via the ``add_observer`` context
@@ -761,23 +898,30 @@ def check_node_logs_after_test(request, provider):
     # already-judged prefix is skipped (re-judging it mis-attributed the
     # previous test's allowed ComputationOutOfPhlogistons lines to
     # test_bridge_api_exploratory), and the teardown-window tail is judged
-    # under the OWNING test's allowances only — this test's allowances
-    # never apply to another test's lines.
+    # under the owning test's allowances. For nodes active at this test's
+    # setup and retired during its body, the new tail uses this test's
+    # allowances while the earlier teardown gap retains its prior owner.
     #
     # Ordering is load-bearing: a NEW shard can reuse a retired node's
     # name (dedicated shard torn down, session shard created — container
     # names are identical). The retired entries must be popped before the
     # active-handle loop below writes fresh bookkeeping for the same
-    # names, or the retired snapshot would be scanned with the new
-    # node's offset.
+    # names, or the retired snapshot would be judged against the new
+    # node's judged-through time.
     for snapshot in getattr(provider, "retired_log_snapshots", []):
+        current_opened = None
+        if id(snapshot) not in retired_before_test and snapshot.name in active_at_setup:
+            current_opened = window_opened
+        if getattr(snapshot, "read_error", None) is not None:
+            scan_errors.append(f"{snapshot.name} (retired): {snapshot.read_error}")
         forbidden.extend(
             scan_retired_snapshot(
                 snapshot.name,
                 snapshot.log_text,
-                _scanned_log_offsets,
+                _judged_through,
                 _last_scan_allowances,
                 allowed,
+                current_opened=current_opened,
             )
         )
     if hasattr(provider, "clear_retired_log_snapshots"):
@@ -785,39 +929,29 @@ def check_node_logs_after_test(request, provider):
 
     for handle in provider.active_handles:
         try:
-            # Scan only the lines THIS test produced: skip the prefix that
-            # already existed at setup. A node attached mid-test has no
-            # recorded offset (defaults to 0), so its whole log — all of which
-            # is from this test — is scanned.
-            offset = start_offsets.get(handle.name, 0)
             # Stream the log file line-by-line when the provider supports it
             # (subprocess) so a large node log isn't loaded whole + splitlines
             # into memory during the post-test scan. Fall back to the string
             # API for providers without a streaming iterator.
             iter_lines = getattr(handle, "iter_log_lines", None)
-            scanned = 0
-            if iter_lines is not None:
-                new_lines = itertools.islice(iter_lines(), offset, None)
-                counted = _count_lines(new_lines, counter := [0])
-                forbidden.extend(scan_lines_for_forbidden(counted, handle.name, allowed))
-                scanned = counter[0]
-            else:
-                tail = handle.logs().splitlines()[offset:]
-                forbidden.extend(scan_lines_for_forbidden(tail, handle.name, allowed))
-                scanned = len(tail)
+            lines = iter_lines() if iter_lines is not None else handle.logs().splitlines()
+            window = LogWindow(window_opened)
+            forbidden.extend(scan_lines_for_forbidden(window.lines(lines), handle.name, allowed))
             record_scanned(
-                handle.name, offset, scanned, _scanned_log_offsets, _last_scan_allowances, allowed
+                handle.name, window.last_logged, _judged_through, _last_scan_allowances, allowed
             )
-        except Exception:
+        except Exception as exc:
             # Fail closed: a failed scan records nothing. The judged-through
-            # offset must not advance (the window was not judged), and this
+            # time must not advance (the window was not judged), and this
             # test's allowances must not be attached to lines it never
             # judged — accumulating allowances across failed scans could
             # hide a forbidden event produced under a stricter test.
-            continue
+            scan_errors.append(f"{handle.name}: {exc}")
 
     if forbidden:
-        pytest.fail(format_errors(forbidden), pytrace=False)
+        scan_errors.insert(0, format_errors(forbidden))
+    if scan_errors:
+        pytest.fail("Log scan failed:\n" + "\n".join(scan_errors), pytrace=False)
 
 
 # ── Resource monitoring ──────────────────────────────────────────────
@@ -891,3 +1025,9 @@ def resource_monitor(request):
     logging.info(monitor.report())
     if monitor.breach is not None:
         pytest.fail(monitor.breach, pytrace=False)
+
+
+def pytest_terminal_summary(terminalreporter):
+    summary = activation_warning_summary()
+    if summary:
+        terminalreporter.write_line(summary)

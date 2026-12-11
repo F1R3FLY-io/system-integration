@@ -53,6 +53,7 @@ import time
 from typing import List, Optional
 
 import pytest
+from f1r3fly.token_amount import parse as parse_amount
 
 from ...infra.assertions import (
     assert_all_nodes_agree_on_block,
@@ -61,6 +62,7 @@ from ...infra.assertions import (
 )
 from ...infra.config import ShardConfig
 from ...infra.keys import VALIDATOR1_ID, VALIDATOR2_ID, VALIDATOR3_ID
+from ...infra.node import MAX_PHLO_LIMIT
 from ...infra.polling import (
     all_blocks_visible,
     get_blocks_if_enough,
@@ -94,7 +96,7 @@ _MIN_PRE_ATTACH_DEPTH = 12
 # advancing during the observer attach window without saturating the
 # horizon density (which can stretch sync past timeout).
 _BG_LOAD_INTERVAL = 2.5
-_BG_LOAD_PHLO_LIMIT = 100_000_000
+_BG_LOAD_PHLO_LIMIT = MAX_PHLO_LIMIT
 
 # How long to keep load running after observer attaches before stopping
 # and asserting drift convergence. Enough to give the observer a chance
@@ -375,7 +377,7 @@ def test_observer_lfs_sync_against_active_shard(observer_shard, timeouts) -> Non
 
             # ── 7. Robust cross-node assertions ───────────────────────
             observer_lfb = observer.last_finalized_block().blockInfo
-            observer_bonds = {b.validator: b.stake for b in observer_lfb.bonds}
+            observer_bonds = {b.validator: parse_amount(b.stake) for b in observer_lfb.bonds}
             assert len(observer_bonds) == len(validators), (
                 f"Observer LFB #{observer_lfb.blockNumber} bonds map has "
                 f"{len(observer_bonds)} entries, expected {len(validators)}: "

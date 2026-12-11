@@ -11,7 +11,7 @@ not a ``docker.Container``.
 from __future__ import annotations
 
 import logging
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 from f1r3fly.client import F1r3flyClient
 from f1r3fly.const import DEFAULT_PHLO_LIMIT, DEFAULT_PHLO_PRICE
@@ -22,6 +22,12 @@ from f1r3fly.vault import VaultAPI
 from .types import NodeRole, PortMapping, ValidatorIdentity
 
 logger = logging.getLogger(__name__)
+
+# The largest phlo limit a test deploy declares: the protocol 7 (v6) default
+# demand cap, the most phlo a block's deploys may declare in total. It is below
+# the node's per-deploy max-phlo-limit (20,000,000), which refuses a deploy
+# above it at admission.
+MAX_PHLO_LIMIT = 5_845_811
 
 # gRPC options for fast failure on dead connections
 _GRPC_OPTIONS = (
@@ -107,6 +113,16 @@ class Node:
         (subprocess sessions). ``None`` otherwise. Its parent is the run's
         session directory."""
         return getattr(self._handle, "data_dir", None)
+
+    def p2p_address(self) -> Tuple[str, int]:
+        return self._handle.p2p_address()
+
+    def tls_certificate(self) -> bytes:
+        return self._handle.tls_certificate()
+
+    @property
+    def p2p_reply_host(self) -> str:
+        return self._handle.p2p_reply_host
 
     # ── HTTP API helpers ──
 
@@ -213,6 +229,14 @@ class Node:
     def send_deploy(self, deploy_proto) -> str:
         """Submit a pre-built DeployDataProto. Returns deploy ID (signature hex)."""
         return self._external_client().send_deploy(deploy_proto)
+
+    def submit_deploy_raw(self, deploy_proto):
+        """Submit a pre-built DeployDataProto and return the node's own
+        ``DeployResponse``. ``send_deploy`` returns the deploy id both when the
+        node admits the deploy and when it answers "Deploy already known", so a
+        test that counts admissions needs the reply itself."""
+        client = self._external_client()
+        return client._deploy_stub.doDeploy(deploy_proto, timeout=client.timeout)
 
     def deploy_string(
         self,
@@ -364,6 +388,10 @@ class Node:
         """Get recent blocks. Returns List[LightBlockInfo]."""
         return self._external_client().show_blocks(depth)
 
+    def get_blocks_by_heights(self, start: int, end: int):
+        """Get blocks at heights start..end inclusive. Returns List[LightBlockInfo]."""
+        return self._external_client().get_blocks_by_heights(start, end)
+
     def get_deploy_data(self, deploy_id: str, block_hash: str = ""):
         """Read data from the deployId channel."""
         return self._external_client().get_data_at_deploy_id(deploy_id, block_hash=block_hash)
@@ -389,12 +417,14 @@ class Node:
         """Get blocks on the main chain. Returns List[LightBlockInfo]."""
         return self._external_client().show_main_chain(depth)
 
-    def preview_private_names(self, timestamp: int, name_qty: int = 1):
-        """Preview unforgeable names for a deployer key + timestamp."""
+    def preview_private_names(self, timestamp: int, valid_after_block_no: int, name_qty: int = 1):
+        """Preview unforgeable names for a deployer key, timestamp and valid-after block."""
         from f1r3fly.crypto import PublicKey
 
         pub_key = PublicKey.from_hex(self._identity.public_hex)
-        return self._external_client().previewPrivateNames(pub_key, timestamp, name_qty)
+        return self._external_client().previewPrivateNames(
+            pub_key, timestamp, valid_after_block_no, name_qty
+        )
 
     def get_event_data(self, block_hash: str, force_replay: bool = False):
         """Get block execution trace. Returns EventInfoResponse."""

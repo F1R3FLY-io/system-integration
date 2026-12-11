@@ -10,6 +10,7 @@ import dataclasses
 import os
 from typing import Dict, FrozenSet, List, Optional, Tuple
 
+from .protocol import configured_protocol_version, protocol_conf_copies, session_conf_text
 from .types import NodeRole, ValidatorIdentity
 
 _DEFAULT_IMAGE = "f1r3flyindustries/f1r3fly-rust:latest"
@@ -36,6 +37,18 @@ def resolve_node_binary(repo_root: str) -> str:
     if override:
         return override
     return os.path.join(repo_root, "services", "f1r3node-rust", "target", "release", "node")
+
+
+def resolve_deploy_queue_binary(repo_root: str) -> str:
+    """Resolve the deploy queue binary from ``F1R3FLY_DEPLOY_QUEUE_BINARY``.
+
+    Falls back to ``services/f1r3node-rust/target/release/deploy-queue``. Only
+    a subprocess shard with ``deploy_queue`` set needs it.
+    """
+    override = os.environ.get("F1R3FLY_DEPLOY_QUEUE_BINARY")
+    if override:
+        return override
+    return os.path.join(repo_root, "services", "f1r3node-rust", "target", "release", "deploy-queue")
 
 
 def resolve_node_defaults_conf(repo_root: str) -> str:
@@ -114,7 +127,9 @@ class TimeoutConfig:
     # poll_until degenerate to one attempt (see infra/polling.py). 30s puts it
     # in line with port_release/finalization/command.
     deploy_inclusion: int = 30
-    finalization: int = 45
+    # A deploy's Finalized verdict waits for the LFB's floor to cover its block,
+    # about one finality round after the block itself finalizes.
+    finalization: int = 105
     command: int = 60
     port_release: int = 30
     # Budget for an inherently multi-block consensus transition to complete:
@@ -123,6 +138,10 @@ class TimeoutConfig:
     # ~quarantine-length + epoch-length blocks by construction (not contention),
     # so they need a budget larger than a single finalization. Used unscaled.
     epoch_transition: int = 90
+    # Budget per block for waits counted in blocks, such as a quarantine
+    # elapsing. About twice the ~5 s a block takes on a lightly loaded
+    # short-epoch shard.
+    block_interval: float = 10.0
     poll_interval: float = 2.0
     scale: float = 1.0
 
@@ -156,8 +175,35 @@ class ShardConfig:
     include_readonly: bool = False
     global_cli_options: Dict[str, str] = dataclasses.field(default_factory=dict)
     per_node_cli_options: Dict[str, Dict[str, str]] = dataclasses.field(default_factory=dict)
+    # Host CPUs a node runs on from its first instruction, by node key ("boot",
+    # "validator1", ..., "readonly"). A node absent here may use every CPU.
+    per_node_cpus: Dict[str, FrozenSet[int]] = dataclasses.field(default_factory=dict)
     extra_wallets: Optional[List[Tuple[str, int]]] = None
     image: Optional[str] = None
+    # A deploy queue in front of each validator. The queue serves the
+    # validator's client ports (gRPC external and HTTP), so tests reach the
+    # validator through it; the validator keeps its other ports.
+    deploy_queue: bool = False
+
+    def __post_init__(self) -> None:
+        unknown = set(self.per_node_cpus) - set(self.node_keys)
+        if unknown:
+            raise ValueError(
+                f"per_node_cpus names nodes this shard does not have: {sorted(unknown)}"
+            )
+        for node_key, cpus in self.per_node_cpus.items():
+            if not cpus or any(cpu < 0 for cpu in cpus):
+                raise ValueError(
+                    f"per_node_cpus[{node_key!r}] must be a non-empty set of CPU "
+                    f"numbers, got {sorted(cpus)}"
+                )
+
+    @property
+    def node_keys(self) -> List[str]:
+        keys = ["boot"] + [f"validator{i + 1}" for i in range(len(self.bonds))]
+        if self.include_readonly:
+            keys.append("readonly")
+        return keys
 
     @property
     def effective_image(self) -> str:
@@ -215,10 +261,27 @@ class ResourcePaths:
     certs_dir: str
     repo_root: str
     integration_tests: str
+    # Casper protocol version the session's nodes run, set at genesis by
+    # ``rust_conf`` and ``standalone_conf``.
+    protocol_version: int = 1
 
     @classmethod
-    def resolve(cls) -> "ResourcePaths":
-        """Build paths relative to the integration-tests directory."""
+    def resolve(cls, protocol_version: Optional[int] = None) -> "ResourcePaths":
+        """The paths a session's nodes run from (``locate``), with node
+        configs for ``protocol_version``.
+
+        ``protocol_version`` selects the Casper protocol the session's nodes
+        run. ``None``, or the version the base configs set, uses the base
+        configs. Another version uses per-session copies of them with only
+        ``protocol-version`` changed (``infra/protocol.py``)."""
+        return cls.locate().with_protocol_version(protocol_version)
+
+    @classmethod
+    def locate(cls) -> "ResourcePaths":
+        """Build paths relative to the integration-tests directory, and check
+        that each one exists. The node configs are not read, so cleanup that
+        needs only the directories does not depend on their protocol
+        settings."""
         # integration-tests/test/infra/config.py → integration-tests/
         integration_tests = os.path.dirname(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -239,6 +302,8 @@ class ResourcePaths:
 
         # Fail fast if any resource is missing
         for field in dataclasses.fields(paths):
+            if field.name == "protocol_version":
+                continue
             path = getattr(paths, field.name)
             if field.name in ("certs_dir", "repo_root", "integration_tests"):
                 if not os.path.isdir(path):
@@ -249,6 +314,33 @@ class ResourcePaths:
                 raise FileNotFoundError(f"Test resource file '{field.name}' not found at {path}")
 
         return paths
+
+    def with_protocol_version(self, protocol_version: Optional[int]) -> "ResourcePaths":
+        """These paths with node configs for ``protocol_version``."""
+        texts = {}
+        base = {}
+        for conf in (self.rust_conf, self.standalone_conf):
+            with open(conf, encoding="utf-8") as source:
+                texts[conf] = source.read()
+            base[conf] = configured_protocol_version(texts[conf], conf)
+        if len(set(base.values())) != 1:
+            raise ValueError(f"The base node configs set different protocol versions: {base}")
+        (base_version,) = set(base.values())
+        if protocol_version is None:
+            protocol_version = base_version
+        if all(
+            session_conf_text(text, protocol_version, conf) == text for conf, text in texts.items()
+        ):
+            return dataclasses.replace(self, protocol_version=protocol_version)
+        rust_conf, standalone_conf = protocol_conf_copies(
+            [self.rust_conf, self.standalone_conf], protocol_version
+        )
+        return dataclasses.replace(
+            self,
+            rust_conf=rust_conf,
+            standalone_conf=standalone_conf,
+            protocol_version=protocol_version,
+        )
 
 
 @dataclasses.dataclass(frozen=True)

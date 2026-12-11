@@ -12,13 +12,16 @@ the method signatures.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
+import requests
 import typing_extensions
 
 from ..config import NodeConfig, ShardConfig
+from ..protocol import assert_protocol_version, record_activation_warnings
 from ..types import PortMapping
 
 logger = logging.getLogger(__name__)
@@ -31,10 +34,14 @@ class RetiredLogSnapshot:
     nodes (attached via ``add_observer`` / ``add_joiner`` context
     managers) don't escape the scanner when their handles are removed
     from ``active_handles`` at context exit.
+
+    ``read_error`` preserves a failed snapshot read so teardown cannot
+    silently judge an empty log as clean.
     """
 
     name: str
     log_text: str
+    read_error: Optional[str] = None
 
 
 class NodeHandle(typing_extensions.Protocol):
@@ -64,6 +71,21 @@ class NodeHandle(typing_extensions.Protocol):
     @property
     def network_name(self) -> str:
         """Docker network or K8s namespace this node belongs to."""
+        ...
+
+    def p2p_address(self) -> Tuple[str, int]:
+        """Host and port at which the test process reaches the node's P2P
+        transport."""
+        ...
+
+    def tls_certificate(self) -> bytes:
+        """PEM certificate the node presents on its P2P transport."""
+        ...
+
+    @property
+    def p2p_reply_host(self) -> str:
+        """Address the node dials to reach a P2P server run by the test
+        process."""
         ...
 
     def logs(self, tail: Optional[int] = None) -> str:
@@ -152,6 +174,8 @@ class Provider(typing_extensions.Protocol):
     Implementations:
       - ``DockerProvider``: uses ``docker run`` / ``docker compose``
       - ``K8sProvider``: uses ``helm install`` / ``kubectl`` (future)
+      - ``RemoteProvider``: adopts an existing shard from an inventory and
+        creates nothing
 
     The provider manages the complete lifecycle: network creation,
     volume provisioning, container/pod startup, health checking,
@@ -165,6 +189,16 @@ class Provider(typing_extensions.Protocol):
 
         Set via ``--keep-running`` CLI flag. Allows post-failure
         inspection of containers, logs, and state.
+        """
+        ...
+
+    @property
+    def node_logs_available(self) -> bool:
+        """Whether ``NodeHandle.logs()`` can read node logs.
+
+        False for providers whose nodes run elsewhere (``RemoteProvider``):
+        the post-test forbidden-pattern scan cannot run in the harness, and
+        their logs are scanned on the node hosts instead.
         """
         ...
 
@@ -321,20 +355,47 @@ def archive_handles(handles: Sequence[NodeHandle], archive_dir: Path) -> None:
             logger.warning("archive_handles: %s failed: %s", h.name, e)
 
 
+def wait_for_deploy_queues(status_urls: Sequence[str], timeout: float) -> None:
+    """Wait until every deploy queue answers ``GET /queue/status``.
+
+    A queue serves its status as soon as it listens; it connects to its
+    validator on its own, so its validator must already be Running.
+    """
+    deadline = time.monotonic() + timeout
+    for url in status_urls:
+        while True:
+            try:
+                if requests.get(url, timeout=5).status_code == 200:
+                    break
+                problem = "not ready"
+            except requests.RequestException as exc:
+                problem = str(exc)
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"deploy queue at {url} did not answer within {timeout}s: {problem}"
+                )
+            time.sleep(1.0)
+
+
 def wait_for_handles_or_archive(
     handles: Sequence[NodeHandle],
     archive_dir: Path,
     timeout: int,
+    protocol_version: Optional[int] = None,
 ) -> None:
     """Wait for each handle to reach Running, archiving logs on failure.
 
+    With ``protocol_version``, each node must then report that Casper protocol
+    version (``infra/protocol.py``). A node that reports another version fails
+    here, so a test never runs on a node that ignores the session's protocol.
+
     Providers call this from their spawn sites (``create_shard``,
-    ``create_standalone``, ``add_node``) BEFORE the handle is tracked
-    in ``_active_handles``. That ordering matters: if the wait raises,
-    the framework's normal teardown paths can't see the handle to
-    archive it, and the post-mortem rnode log is lost. Archive every
-    handle to ``archive_dir`` here before re-raising so each spawned
-    process's log survives an early startup failure.
+    ``create_standalone``, ``add_node``). A provider may not track a handle
+    in ``_active_handles`` until this returns, so its teardown would not see
+    it: archive every handle to ``archive_dir`` here before re-raising so
+    each spawned process's log survives an early startup failure. A provider
+    whose processes outlive a failed wait (the subprocess provider) tracks
+    them first, so teardown also stops them.
     """
     # Local import to avoid circular dependency on infra.polling at
     # module-load time. base.py is a protocol contract that polling
@@ -350,6 +411,9 @@ def wait_for_handles_or_archive(
                 timeout=timeout,
                 status_url=f"http://{h.grpc_host}:{h.ports.http}/api/status",
             )
+        if protocol_version is not None:
+            assert_protocol_version(handles, protocol_version)
+            record_activation_warnings(handles, protocol_version)
     except Exception:
         archive_handles(handles, archive_dir)
         raise

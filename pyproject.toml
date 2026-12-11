@@ -26,15 +26,15 @@ pytest-json = "*"
 pytest-xdist = "*"
 typing-extensions = "*"
 urllib3 = ">=1.24.2"
-ecdsa = "*"
 eth-hash = { version = "*", extras = ["pycryptodome"] }
 pycryptodome = "*"
-pyf1r3fly = { git = "https://github.com/F1R3FLY-io/pyf1r3fly.git", rev = "34ff0419456f" }
+pyf1r3fly = { git = "https://github.com/F1R3FLY-io/pyf1r3fly.git", rev = "f47c4e50e584f4f1b13acf8422dc5a50cf4544cc" }
 requests = "*"
 pytest-timeout = "^2.4.0"
 pytest-instafail = "^0.5.0"
 websocket-client = "^1.9.0"
 pyhocon = "^0.3.63"
+lz4 = "^4.0"
 
 [tool.poetry.scripts]
 shardctl = "shardctl.cli:app"
@@ -44,6 +44,7 @@ requires = ["poetry-core"]
 build-backend = "poetry.core.masonry.api"
 
 [tool.pytest.ini_options]
+log_level = "info"
 log_cli = true
 log_cli_level = "info"
 log_cli_format = "%(message)s"
@@ -56,6 +57,11 @@ testpaths = ["integration-tests/test/tests"]
 markers = [
 	"xdist_group: assign test to an xdist load group (shared, custom, standalone)",
 	"requires_node_capabilities(*names): run only when every named node capability is supplied with --node-capability",
+	"allow_forbidden_patterns(*keys): exempt expected log events from named FORBIDDEN_PATTERNS checks in infra/log_events.py",
+	"remote_shard: allow this test to run against an adopted shard with --provider=remote",
+	"isolated_shard: order this test before tests that use the session-scoped shared shard to avoid running both shards at once",
+	"opt_in(env_var, value=None): deselect this test unless the environment variable is set to the given value, or is nonempty if no value is given",
+	"protocol_version(*versions): the Casper protocol versions this test is written for (unmarked tests: protocol 1); deselected in a session that runs another version (--protocol-version)",
 ]
 # Per-test timeout (seconds). Includes fixture setup time, so session-scoped
 # fixtures (shard startup: compose up + 5 containers reaching Running state)
