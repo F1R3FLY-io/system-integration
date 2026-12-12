@@ -1,0 +1,54 @@
+#cloud-config
+# Docker, the host firewall and the host-side diagnostics only. Every repository
+# file a node runs - the compose files, conf/shard.conf, the genesis pair,
+# .env.shard - is pushed from one workstation by scripts/shard-push.sh, so the
+# fleet cannot drift the way a per-host git checkout does.
+
+package_update: true
+packages:
+  - ca-certificates
+  - curl
+  - git
+  - jq
+  - gdb
+  - sysstat
+  - iptables-persistent
+
+write_files:
+  - path: /etc/docker/daemon.json
+    content: |
+      {
+        "log-driver": "json-file",
+        "log-opts": { "max-size": "100m", "max-file": "3" }
+      }
+  # Per-minute host history (sar -r -B -d -u) from first boot, so memory,
+  # paging and disk around a stall can be read after the fact; the packaged
+  # interval of ten minutes averages a stall away.
+  - path: /etc/systemd/system/sysstat-collect.timer.d/every-minute.conf
+    content: |
+      [Timer]
+      OnCalendar=
+      OnCalendar=*:*:00
+
+runcmd:
+  - sed -i 's/^ENABLED=.*/ENABLED="true"/' /etc/default/sysstat
+  - systemctl daemon-reload
+  - systemctl enable --now sysstat sysstat-collect.timer sysstat-summary.timer
+  - install -m 0755 -d /etc/apt/keyrings
+  - curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  - chmod a+r /etc/apt/keyrings/docker.asc
+  - echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu jammy stable" > /etc/apt/sources.list.d/docker.list
+  - apt-get update
+  - apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+  - systemctl enable --now docker
+  - usermod -aG docker ubuntu
+  # The OCI Ubuntu image ships an INPUT policy that admits SSH and little else,
+  # so an open security list alone does not make a node reachable by its peers.
+  - iptables -I INPUT 1 -p tcp -s 10.1.0.0/16 --dport 40400:40405 -j ACCEPT
+  # Client gRPC and HTTP for callers outside the VCN, such as a load driver or
+  # block explorer. Matches the security list's two public rules.
+  - iptables -I INPUT 1 -p tcp --dport 40401 -j ACCEPT
+  - iptables -I INPUT 1 -p tcp --dport 40403 -j ACCEPT
+  - netfilter-persistent save
+  - install -d -o ubuntu -g ubuntu /home/ubuntu/system-integration
+  - touch /var/lib/cloud/instance/f1r3fly-node-ready

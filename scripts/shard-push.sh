@@ -4,13 +4,11 @@
 # the fleet cannot drift the way per-host clones do - shard02's five hosts each
 # carry a dirty checkout that `git pull` now refuses.
 #
-# The instance list comes from OpenTofu, so a partial apply pushes to the hosts
-# that exist and reports the rest as absent. infra/<shard> holds that OpenTofu
-# configuration and is operator-local: it is not committed, because it carries
-# tenancy-specific identifiers.
+# The instance list comes from the run's OpenTofu workspace in infra/shard, so a
+# partial apply pushes to the hosts that exist and reports the rest as absent.
 #
-#   ./testnet-push.sh --shard <shard> --image <repo>@sha256:... --only boot
-#   ./testnet-push.sh --shard <shard> --image <repo>@sha256:... \
+#   ./shard-push.sh --shard <run> --image <repo>@sha256:... --only boot
+#   ./shard-push.sh --shard <run> --image <repo>@sha256:... \
 #       --bootstrap-id <40 hex> --skip boot
 #
 # A private image needs --registry-user and --registry-token-file as well; use
@@ -34,7 +32,7 @@ REGISTRY_USER=""
 REGISTRY_TOKEN_FILE=""
 NETWORK_ID=""
 
-die() { printf 'testnet-push: %s\n' "$1" >&2; exit 1; }
+die() { printf 'shard-push: %s\n' "$1" >&2; exit 1; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -47,7 +45,7 @@ while [ $# -gt 0 ]; do
     --registry-user)       REGISTRY_USER="${2:-}"; shift 2 ;;
     --registry-token-file) REGISTRY_TOKEN_FILE="${2:-}"; shift 2 ;;
     --network-id)          NETWORK_ID="${2:-}"; shift 2 ;;
-    -h|--help)      sed -n '2,16p' "$0"; exit 0 ;;
+    -h|--help)      sed -n '2,14p' "$0"; exit 0 ;;
     *)              die "unknown argument: $1" ;;
   esac
 done
@@ -70,12 +68,11 @@ if [ -n "$REGISTRY_TOKEN_FILE" ] || [ -n "$REGISTRY_USER" ]; then
 fi
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
-INFRA_DIR="$REPO_ROOT/infra/$SHARD"
+INFRA_DIR="$REPO_ROOT/infra/shard"
 GENESIS_DIR="$REPO_ROOT/genesis-shard/$SHARD"
 ENV_DIR="$REPO_ROOT/shard-keys/$SHARD/env"
 TOFU=${TOFU:-$(command -v tofu || printf '%s' "$HOME/bin/tofu")}
 
-[ -d "$INFRA_DIR" ]  || die "no OpenTofu directory at $INFRA_DIR"
 [ -x "$TOFU" ]       || die "tofu not found; set TOFU=/path/to/tofu"
 [ -f "$GENESIS_DIR/bonds.txt" ] && [ -f "$GENESIS_DIR/wallets.txt" ] \
   || die "genesis pair missing from $GENESIS_DIR (run shard-setup.sh first)"
@@ -86,9 +83,9 @@ TOFU=${TOFU:-$(command -v tofu || printf '%s' "$HOME/bin/tofu")}
 # reject, and nothing else in the pipeline would notice.
 DIGEST=$(cat "$GENESIS_DIR/bonds.txt" "$GENESIS_DIR/wallets.txt" | sha256sum | cut -d' ' -f1)
 
-NODES_JSON=$("$TOFU" -chdir="$INFRA_DIR" output -json nodes) \
-  || die "could not read the nodes output; has tofu apply run?"
-HOSTS_BLOCK=$("$TOFU" -chdir="$INFRA_DIR" output -raw etc_hosts_block)
+NODES_JSON=$(TF_WORKSPACE="$SHARD" "$TOFU" -chdir="$INFRA_DIR" output -json nodes) \
+  || die "could not read the nodes output of workspace $SHARD; has tofu apply run for it?"
+HOSTS_BLOCK=$(TF_WORKSPACE="$SHARD" "$TOFU" -chdir="$INFRA_DIR" output -raw etc_hosts_block)
 
 selected() { # selected <node>
   local n="$1"

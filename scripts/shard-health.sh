@@ -6,8 +6,8 @@
 # days of zero finalization, and host mem_available read higher during a
 # cache-starvation collapse than before it.
 #
-#   ./testnet-health.sh --shard <shard>
-#   ./testnet-health.sh --shard <shard> --samples 3 --interval 30
+#   ./shard-health.sh --shard <run>
+#   ./shard-health.sh --shard <run> --samples 3 --interval 30
 #
 # Two or more samples are what establish that heights advance. One sample can
 # only show that nodes agree, which a wedged chain also does.
@@ -19,7 +19,7 @@ SAMPLES=2
 INTERVAL=30
 SSH_KEY="$HOME/.ssh/rgb-oracle"
 
-die() { printf 'testnet-health: %s\n' "$1" >&2; exit 1; }
+die() { printf 'shard-health: %s\n' "$1" >&2; exit 1; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -36,13 +36,13 @@ done
 [ "$SAMPLES" -ge 1 ] 2>/dev/null || die "--samples must be a positive integer"
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
-INFRA_DIR="$REPO_ROOT/infra/$SHARD"
+INFRA_DIR="$REPO_ROOT/infra/shard"
 TOFU=${TOFU:-$(command -v tofu || printf '%s' "$HOME/bin/tofu")}
 
 [ -x "$TOFU" ] || die "tofu not found; set TOFU=/path/to/tofu"
 
-NODES_JSON=$("$TOFU" -chdir="$INFRA_DIR" output -json nodes) \
-  || die "could not read the nodes output from $INFRA_DIR"
+NODES_JSON=$(TF_WORKSPACE="$SHARD" "$TOFU" -chdir="$INFRA_DIR" output -json nodes) \
+  || die "could not read the nodes output of workspace $SHARD in $INFRA_DIR"
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
