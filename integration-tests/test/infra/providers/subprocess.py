@@ -833,6 +833,10 @@ class SubprocessProvider:
                 f"--bonds-file={genesis_dir}/bonds.txt",
                 f"--wallets-file={genesis_dir}/wallets.txt",
             ]
+            # The observer checks genesis against the inputs genesis is
+            # built from, the threshold among them.
+            if config.ftt is not None:
+                ro_cli.append(f"--fault-tolerance-threshold={config.ftt}")
             ro_cli += _extra_cli("readonly")
             handles.append(
                 self._spawn(

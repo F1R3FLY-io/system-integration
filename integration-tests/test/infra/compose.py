@@ -273,7 +273,12 @@ def generate_compose(
             "--no-upnp",
             "--allow-private-addresses",
             "--heartbeat-disabled",  # readonly never proposes regardless of shard config
-        ] + _extra_cli(ro_key)
+        ]
+        # The observer checks genesis against the inputs genesis is built
+        # from, the threshold among them.
+        if config.ftt is not None:
+            ro_command.append(f"--fault-tolerance-threshold={config.ftt}")
+        ro_command += _extra_cli(ro_key)
 
         services[ro_key] = {
             "image": config.effective_image,
