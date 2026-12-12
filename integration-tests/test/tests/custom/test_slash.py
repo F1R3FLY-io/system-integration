@@ -66,6 +66,7 @@ from ...infra.slashing import (
     block_dependencies,
     classify_reissues,
     epoch_boundaries,
+    latest_by_sender,
     merge_rejections,
     moved_once,
     read_limit,
@@ -200,20 +201,30 @@ def _silence(
     min_seq=0,
 ):
     """Pause ``identity``'s node once it has a block at ``min_seq`` or above,
-    and return its latest block once every running node holds it."""
+    and return its latest block once every running node holds it.
 
-    def _latest():
+    The other validators go on proposing while the node is paused, so the
+    search after the pause reads every height that the observer holds, and
+    not only the most recent heights. A later block of a validator can be at
+    a lower height than an earlier one, so the search starts at height 0."""
+
+    def _recent():
         own = [b for b in ro.get_blocks(10) if b.sender == identity.public_hex]
         return max(own, key=lambda b: b.seqNum) if own else None
 
-    poll_until(
-        predicate=lambda: (lambda b: b if b and b.seqNum >= min_seq else None)(_latest()),
+    found = poll_until(
+        predicate=lambda: (lambda b: b if b and b.seqNum >= min_seq else None)(_recent()),
         timeout=timeouts.finalization * 5,
         interval=timeouts.poll_interval,
         description=f"{identity.name} at sequence number {min_seq}",
     )
     paused.pause(node)
     time.sleep(timeouts.blocks(2))
+
+    def _latest():
+        tip = max((b.blockNumber for b in ro.get_blocks(1)), default=found.blockNumber)
+        return latest_by_sender(ro.get_blocks_by_heights, identity.public_hex, 0, tip, _HEIGHT_PAGE)
+
     latest = poll_until(
         predicate=_latest,
         timeout=timeouts.finalization,

@@ -150,6 +150,11 @@ class Shard:
     def all_nodes(self) -> List[Node]:
         return list(self._nodes.values())
 
+    @property
+    def handles(self) -> list:
+        """The node handles of the shard (a copy), as ``archive_handles`` takes them."""
+        return list(self._handles)
+
     def node(self, name: str) -> Node:
         """Access node by role key: 'boot', 'validator1', 'validator2', etc."""
         if name not in self._nodes:

@@ -548,7 +548,9 @@ def run_load(
     out: Optional[str] = None,
     wait_for_baseline: bool = True,
     protocol_version: int = 1,
-) -> LoadRun:
+    on_event: Optional[Callable[..., None]] = None,
+    setup_only: bool = False,
+) -> Optional[LoadRun]:
     """Run ``steps`` of ``workload`` against ``shard``, signed by ``senders``.
 
     Each sender submits to one validator, or with ``spread`` a sender's
@@ -561,7 +563,13 @@ def run_load(
     finalized a block and all are within 5 heights of each other.
     ``protocol_version`` is the shard's Casper protocol, which decides where
     each deploy's result and cost are read.
+
+    ``on_event(event, phase)`` is called with ``before_prepare``,
+    ``prepared`` (or ``prepare_failed``, before the error is raised again),
+    ``step_start`` and ``step_end`` of each step, and ``drained``.
+    ``setup_only`` returns None after the workload's setup, without steps.
     """
+    emit = on_event or (lambda event, phase=None: None)
     named_validators = shard.named_validators
     validators = list(named_validators.values())
     pairs = node_key_pairs(validators, senders)
@@ -579,16 +587,24 @@ def run_load(
 
     node, key = pairs[0]
     vabn = VabnSource(validators)
-    workload.prepare(
-        SetupContext(
-            node=node,
-            key=key,
-            all_nodes=shard.all_nodes,
-            timeout=timeouts.finalization,
-            vabn=vabn,
-            protocol_version=protocol_version,
+    emit("before_prepare")
+    try:
+        workload.prepare(
+            SetupContext(
+                node=node,
+                key=key,
+                all_nodes=shard.all_nodes,
+                timeout=timeouts.finalization,
+                vabn=vabn,
+                protocol_version=protocol_version,
+            )
         )
-    )
+    except Exception:
+        emit("prepare_failed")
+        raise
+    emit("prepared")
+    if setup_only:
+        return None
 
     def plan(index: int) -> PlannedDeploy:
         if spread:
@@ -642,6 +658,7 @@ def run_load(
         for step in steps:
             submitter = OpenLoopSubmitter(OpenLoopSubmitter.workers_for(step.rate))
             tracker.cycle_stats()
+            emit("step_start", step.phase)
             start = time.time()
             stats = submitter.run(
                 step.rate,
@@ -655,6 +672,7 @@ def run_load(
                 on_refused=resubmitter.refused if resubmitter else None,
             )
             end = time.time()
+            emit("step_end", step.phase)
             index += int(step.rate * step.hold)
             health = sampler.window(start, end)
             verdict = judge_step(step.rate, stats, health)
@@ -725,6 +743,7 @@ def run_load(
             windows_closed_at,
         )
         drained_after = time.time() - drain_start
+        emit("drained")
         # Nodes that fell behind under load catch up after it stops, so
         # convergence gets a deploy window of its own.
         converge_start = time.time()
