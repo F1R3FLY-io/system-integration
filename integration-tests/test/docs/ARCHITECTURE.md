@@ -55,6 +55,8 @@ Session-scoped fixtures are built once; tests sharing a fixture run on one pytes
 | `wait_for_exit(timeout=180)` | Block until exit; return exit code or None on timeout |
 | `resource_usage() -> dict` | `{memory_mb, cpu_percent, memory_limit_mb}` |
 | `stop()` | Stop without removing |
+| `start()` | Start a stopped node with the configuration it was created with. Subprocess waits until every port the node listens on is free again (a port can stay in TIME_WAIT); Docker runs `docker start`. `Node.start(timeout)` then waits until the node is running. |
+| `wipe(keep_signing_record)` | Delete a stopped node's data, and its signing record unless kept. Started again, a validator restores from its peers, as an operator's restore does. Docker mounts only the named volumes, so the bound conf, genesis and certificate files stay. |
 | `remove()` | Force-remove resources |
 
 ### Provider — shard/session operations
@@ -65,7 +67,7 @@ Session-scoped fixtures are built once; tests sharing a fixture run on one pytes
 | `keep_on_failure: bool` | Via `--keep-on-failure`: `destroy_shard()` preserves the shard **only when its test failed**, otherwise tears down normally. The "did the current test fail?" signal comes from `infra/run_outcome.py` — `sys.exc_info()` for inline `try/finally: shard.destroy()` teardown (the failing exception is still propagating), or the `pytest_runtest_makereport` hook's recorded `call` outcome for fixture-finalization teardown. Pairs with `-x`. |
 | `active_handles: List[NodeHandle]` | Every handle this provider created; used by log scanner |
 | `create_shard(config) -> List[NodeHandle]` | Spin up bootstrap + validators + optional readonly |
-| `add_node(network, node_config, bootstrap) -> NodeHandle` | Attach a joiner or observer (role taken from `node_config.role` — `JOINER` or `READONLY`). READONLY adds `--heartbeat-disabled` and skips validator-identity flags. |
+| `add_node(network, node_config, bootstrap, signing_record_of=None) -> NodeHandle` | Attach a joiner or observer (role taken from `node_config.role` — `JOINER` or `READONLY`). READONLY adds `--heartbeat-disabled` and skips validator-identity flags. A joiner given `signing_record_of` starts from a copy of that node's signing record. |
 | `remove_node(handle)` | Tear down one joiner or observer |
 | `destroy_shard(handles)` | Tear down a full shard |
 | `create_standalone(config) -> NodeHandle` | Single-node shard for isolated tests |
@@ -239,14 +241,15 @@ Design for `NotImplementedError` with clear guidance as a first pass — `K8sPro
 | `ports.py` | `PortAllocator` |
 | `cleanup.py` | `DockerCleanupRegistry` (see Section 4); other providers own their own resource lifetime |
 | `polling.py` | Node-aware wrappers around `f1r3fly.polling` (`deploy_and_read`, `wait_for_deploy_finalized` for canonical-state per-deploy tracking, `wait_for_finalized` for block-height advancement, `deploy_with_fallback`, `poll_until`) |
-| `assertions.py` | Deploy/shard assertions re-exported from `f1r3fly.deploy` + `f1r3fly.par`; cross-node helpers (`assert_block_finalized_on_all_nodes`, `assert_all_deploys_finalized_on_all_nodes`, `assert_bonds_map_consistent_across_nodes`, `assert_all_nodes_agree_on_block`, `assert_all_nodes_agree_on_lfb`, `assert_contracts_consistent_across_nodes`), plus the finalized-value family (`assert_channel_consistent_across_nodes`, `assert_balance_consistent_across_nodes`, and the polling `await_channel_converges_on_all_nodes` / `await_balance_converges_on_all_nodes`, which enforce non-regression and anti-double-apply bounds while converging). **Deploy- vs block-level finalization:** `assert_all_deploys_finalized_on_all_nodes` is the bg-load/orphan-regression helper — it polls each node's `deploy_finalization_status` (re-homing-aware: a deploy whose first block loses a merge and is re-included into a finalized descendant counts as finalized), where `assert_block_finalized_on_all_nodes` checks one fixed block hash (correct only when the block itself is the one that finalizes, e.g. a specific PoS/foreground block). |
+| `assertions.py` | Deploy/shard assertions re-exported from `f1r3fly.deploy` + `f1r3fly.par`; cross-node helpers (`assert_block_finalized_on_all_nodes`, `assert_all_deploys_finalized_on_all_nodes`, `assert_bonds_map_consistent_across_nodes`, `assert_all_nodes_agree_on_block`, `assert_all_nodes_agree_on_lfb`, `assert_contracts_consistent_across_nodes`), plus the finalized-value family (`assert_channel_consistent_across_nodes`, `assert_balance_consistent_across_nodes`, and the polling `await_channel_converges_on_all_nodes` / `await_balance_converges_on_all_nodes`, which enforce non-regression and anti-double-apply bounds while converging). **Deploy- vs block-level finalization:** `assert_all_deploys_finalized_on_all_nodes` is the bg-load/orphan-regression helper — it polls each node's `deploy_finalization_status` (re-homing-aware: a deploy whose first block loses a merge and is re-included into a finalized descendant counts as finalized), where `assert_block_finalized_on_all_nodes` checks one fixed block hash (correct only when the block itself is the one that finalizes, e.g. a specific PoS/foreground block). `assert_fresh_observer_syncs` attaches a fresh observer and requires it to restore and keep up. |
+| `restore.py` | How a validator's chain continues after its node restarts or is restored: `blocks_of` (its blocks on an observer) and `assert_sequence_resumed` (its first new block is above all of them, with a `Recovery` statement exactly when it lost its signing record) |
 | `bridge.py` | Shared bridge-contract helpers — `BRIDGE_CONTRACT`, `extract_bridge_uris`, `make_query_rho`, `query_one`, `wait_for_registry_visible` (effects-visible barrier, not just block-visible) |
 | `log_events.py` | `SYNC_MARKERS` + `marker()` for node log lines tests wait FOR; structured log event parsing + `scan_for_forbidden` (single unified `FORBIDDEN_PATTERNS` dict with per-pattern marker opt-out) |
 | `token_metadata.py` | HTTP `/api/status` token helper (on-chain queries via pyf1r3fly) |
 | `genesis.py` | Custom genesis file generation |
 | `compose.py` | Dynamic Docker Compose YAML generation |
 | `node.py` | `Node` — wraps handle + pyf1r3fly clients + HTTP helpers |
-| `shard.py` | `Shard` — collection of `Node`s + joiner/observer attach + adoption (`add_joiner` transient context-manager; `attach_joiner` persistent with identity; `attach_observer` persistent readonly) |
+| `shard.py` | `Shard` — collection of `Node`s + joiner/observer attach + adoption (`add_joiner` transient context-manager; `attach_joiner` persistent with identity, optionally from a copy of another node's signing record; `attach_observer` persistent readonly) |
 | `resource_monitor.py` | `--monitor` flag implementation (peak memory/CPU via `docker stats`) |
 | `metrics.py` | Prometheus metric helpers; `LifecycleTracker` (every deploy's outcome on every node) |
 | `load.py` | Open-loop submitter, deploy queue refusals and resubmission, deploy kinds, funded senders |

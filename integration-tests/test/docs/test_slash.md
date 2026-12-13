@@ -4,7 +4,7 @@
 
 How a live shard judges and punishes misbehaving validators. Each test runs a shard as production does: heartbeat on, the shard's fault-tolerance threshold, an epoch of 10 blocks (`--epoch-length 10`, also on the joiner), four validators of stake 100/200/300/400 and a read-only observer. Misbehaviour is injected over the P2P transport with `infra/p2p_client.NodeClient`, as blocks signed with a validator's key and built from blocks that validator really produced.
 
-Only equivocation is slashable: two blocks one key signed at one sequence number, in any order and however late the second arrives. Every other offence is judged against the receiving node's own state, so the node rejects the block and its sender keeps its stake. A slash carries both blocks' signed commitments, so every node checks the evidence the same way, whatever it holds.
+Two offences are slashable. One is equivocation: two blocks one key signed at one sequence number, in any order and however late the second arrives. The other is a false recovery commitment: a block that commits, for a restored validator's recovery, to a block of that validator below one its own previous block cites. Every other offence is judged against the receiving node's own state, so the node rejects the block and its sender keeps its stake. A slash carries the signed commitments of the blocks it cites, each with the link to the previous block it names, so every node checks the evidence the same way, whatever it holds.
 
 Each test checks the outcome the way the network must agree on it: every receiving node reaches the verdict, a slash finalizes on every node, finalized stake and the committee are identical everywhere, and the chain keeps finalizing.
 
@@ -14,7 +14,7 @@ Runs under the subprocess and Docker providers. Under Docker the nodes reply to 
 
 ### `test_rejected_offences_do_not_punish` (4 shards)
 
-v1 and v2 are attackers: they propose only when the test tells them to (`--heartbeat-disabled` on those two nodes). Each offence is the attacker's next block, built on its latest, with one thing wrong. A sender that has signed a block at a sequence number cannot sign another there without equivocating, so each attacker commits one such offence per shard and then stays silent; v3 and v4 hold 70% of the stake and keep finalizing. The test is parametrized over four pairs of offences, one shard each. Each offence is sent to every other node, and every one of them must reach the verdict.
+v1 and v2 are attackers: they propose only when the test tells them to (`--heartbeat-disabled` on those two nodes). Each offence is the attacker's next block, built on its latest, with one thing wrong. It carries none of its latest block's statements: the node judges statements before it replays a block, so a committee handoff copied from the latest block would be the verdict instead of the offence. A sender that has signed a block at a sequence number cannot sign another there without equivocating, so each attacker commits one such offence per shard and then stays silent; v3 and v4 hold 70% of the stake and keep finalizing. The test is parametrized over four pairs of offences, one shard each. Each offence is sent to every other node, and every one of them must reach the verdict.
 
 | Offence | Sender | Verdict |
 |---------|--------|---------|
@@ -38,6 +38,7 @@ Then: the chain keeps finalizing, no forged block and no slash finalizes, finali
 1. v1 moves on, then signs a sibling of its previous block and goes quiet; only v2 receives the sibling (`IgnorableEquivocation`).
 2. v2 signs a sibling of its latest block and goes quiet; v3 first receives a block built on v2's sibling and holds it until the sibling arrives (v3 asks the test's P2P client for the sibling and does not start to validate the block), then receives the sibling (`AdmissibleEquivocation`) and only then validates the held block. The held block claims a random pre-state hash that no merge makes. The node checks a block's pre-state before its rejected deploys, so v3 always logs `Computed pre-state hash ... does not equal block's pre-state hash <forged[:10]>...` and then records the block as `InvalidTransaction`. The test waits for both lines on v3, and no running node finalizes the block. The test allows `InvalidTransaction` and `ComputedPreStateMismatch` in the log scan, and after the shard teardown it checks that every such line is on v3 and names the held block or its forged pre-state.
 3. v3's next block slashes v1 again; v4 and the observer reject it (`UnauthorizedSlashDeploy`, v1 has no stake left) and it never finalizes. v3 then stays silent; v4 holds the stake that keeps finalizing.
+4. v3 signs another next block. It cites the block of v4 before the one v3's latest block cites, and carries a new recovery commitment to v4 that names that earlier block. v4 and the observer refuse it, since it cites a lower block of v4 than v3's previous block did, and each logs `Keeping evidence of a false recovery commitment`: v3's previous block shows it held the later block. v4 then slashes v3 with that evidence, and the slash finalizes once, as in the steps above.
 
 After each slash: it finalizes on every running node; finalized stake and the committee agree everywhere; every honest validator still gets blocks finalized. Honest proposers that see the evidence first may each slash in parallel blocks, and the merge keeps one. A block may slash again on top of a block that already did only under the reissue conditions in [Key assertions](#key-assertions).
 
@@ -45,7 +46,7 @@ After each slash: it finalizes on every running node; finalized stake and the co
 
 Two nodes receive an equivocator's twins in opposite orders. The verdicts on the twins differ by node, and everything that follows from them must not.
 
-v1 is the attacker and runs two nodes with one key: v1 and a joiner, `validator1-double`, with its heartbeat disabled. Each node proposes a block that carries its own deploy at the same sequence number, so the node makes both twins. A node learns of a block from an announcement and then asks the announcer for it. So the test pauses every node that holds a twin while it gives that twin to another node, and each node's order is exact:
+v1 is the attacker and runs two nodes with one key: v1 and a joiner, `validator1-double`, with its heartbeat disabled. The joiner starts from a copy of v1's signing record (`attach_joiner(..., signing_record_of=v1)`), as a second node of one validator would; without it, the joiner knows a restore dropped its key's latest blocks and holds its proposals until its peers commit to them. Each node proposes a block that carries its own deploy at the same sequence number, so the node makes both twins. A node learns of a block from an announcement and then asks the announcer for it. So the test pauses every node that holds a twin while it gives that twin to another node, and each node's order is exact:
 
 1. Every node except v1 is paused. v1 proposes a block, the test fetches it, and v1 is paused for the rest of the test.
 2. The second node runs and proposes the twin at the same sequence number. The test fetches it, and the second node is paused for the rest of the test.
@@ -55,14 +56,22 @@ v1 is the attacker and runs two nodes with one key: v1 and a joiner, `validator1
 
 Every running node finalizes v2's block and v1's proposed block. Every running node reports the deploy in v1's proposed block as `Finalized`. The nodes slash v1 once and agree on finalized stake and committee membership.
 
-### `test_uneven_proposing_is_not_punished`
+### `test_uneven_proposing_is_not_punished` (3 shards)
 
-v2 stays silent for 40 blocks while the others propose, then returns. Nobody is slashed, stake and the committee are unchanged on every node, and v2 gets blocks finalized again.
+v2 stays silent for 40 blocks while the others propose, then returns. The test is parametrized over how v2 is absent:
+
+| Absence | What v2's node does |
+|---------|---------------------|
+| `paused` | paused, then resumed |
+| `restored-with-record` | stopped, its data wiped, started again with its signing record; it restores from its peers |
+| `restored-without-record` | stopped, its data and its signing record wiped, started again; it restores from its peers |
+
+Nobody is slashed, stake and the committee are unchanged on every node, and v2 gets blocks finalized again. A restored v2's first block is above every block of it that the observer held before the stop (`infra/restore.assert_sequence_resumed`). It carries a `Recovery` statement only without its record, and then the statement recovered to v2's latest block, which its peers held.
 
 ## Key assertions
 
 - **Verdict:** each receiving node logs `Recording invalid block <hash[:10]>... for <Variant>.` A hash mismatch has no log line, so the test reads `block_integrity_rejected` from the node's `/metrics` (`infra/metrics.metric_value`). A block held until a block it cites arrives has no log line either. The node asks its peers for the missing block, so the test waits for each judge to ask its P2P client for that hash. Only the injected block cites the missing block, so the request ties the verdict to the injected block. The test also checks that the node does not log `Block <hash[:10]>... processing started.` for the held block until its dependency arrives.
-- **Finalized slash:** slashes are read from blocks every node has finalized (`slash_evidence`), keyed by the hashes of the two blocks their evidence names, which pyf1r3fly recomputes from the commitments. A block that slashes the same pair of blocks twice fails the test. A slash on top of a block that already slashed that pair fails the test unless both reissue conditions below are true.
+- **Finalized slash:** slashes are read from blocks every node has finalized (`slash_evidence`), keyed by the hashes of the two blocks an equivocation's evidence names, or of the one block a false commitment's evidence names, which pyf1r3fly recomputes from the commitments. A block that slashes the same pair of blocks twice fails the test. A slash on top of a block that already slashed that pair fails the test unless both reissue conditions below are true.
 - **Stake:** read from the finalized state (`readonly.pos.get_bonds()`). A block's `bonds` field is the committee at its finalized floor and does not show its own slash.
 - **Committee:** the bonds field of a block every node has finalized, identical on every node.
 - **Epoch boundaries:** after each slash, the chain runs to the second epoch boundary above the lowest slashing block. The epoch length comes from the node (`GET /api/epoch`). The suite also waits until the observer finalizes that boundary, so the checked heights always include it. Then:
@@ -90,7 +99,10 @@ v2 stays silent for 40 blocks while the others propose, then returns. Nobody is 
 
 ## Infrastructure used
 
-- `infra/p2p_client.py`: `NodeClient` handshakes for the node's network and chain identity, fetches blocks, pushes forged ones and waits for a node to request a block. It fails at once when a node refuses a message instead of acknowledging it. `slash_evidence` lists the block-hash pair each of a block's slashes proves.
+- `infra/p2p_client.py`: `NodeClient` handshakes for the node's network and chain identity, fetches blocks, pushes forged ones and waits for a node to request a block. It fails at once when a node refuses a message instead of acknowledging it. `slash_evidence` lists the block hashes each of a block's slashes proves. `require_p2p_reply_path` skips the test where nodes cannot dial the client back.
+- pyf1r3fly with the node's block hash scheme v4 and linked slash evidence (`crypto.equivocation_slash`). The suite fails at once with an older pyf1r3fly.
+- `infra/restore.py`: a validator's blocks on the observer, and the check that its sequence resumed after a restart or restore. `Node.stop()`, `Node.start(timeout)` and `Node.wipe(keep_signing_record)`, implemented by each provider.
+- `Shard.attach_joiner(..., signing_record_of=node)` starts a joiner from a copy of another node's signing record.
 - `Node.p2p_address()`, `Node.tls_certificate()`, `Node.p2p_reply_host`, implemented by each provider.
 - `ShardConfig.extra_wallets` funds validator 4's vault, which the default genesis wallets leave empty.
 - `@pytest.mark.allow_forbidden_patterns(...)` per test, allowing the log patterns its forgeries provoke. The scan cannot limit a pattern to one node or block, so `test_equivocation_is_slashed_network_wide` checks in the test that its allowed patterns occur only for its forged block. This check reads the logs that the shard teardown keeps for the log scan, so it does not read a running node's log a second time. A running node can rotate its log during a read, so the Docker provider reads a log again, with longer pauses, until the list of log files does not change.
