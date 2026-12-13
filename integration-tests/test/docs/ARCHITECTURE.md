@@ -67,7 +67,7 @@ Session-scoped fixtures are built once; tests sharing a fixture run on one pytes
 | `keep_on_failure: bool` | Via `--keep-on-failure`: `destroy_shard()` preserves the shard **only when its test failed**, otherwise tears down normally. The "did the current test fail?" signal comes from `infra/run_outcome.py` — `sys.exc_info()` for inline `try/finally: shard.destroy()` teardown (the failing exception is still propagating), or the `pytest_runtest_makereport` hook's recorded `call` outcome for fixture-finalization teardown. Pairs with `-x`. |
 | `active_handles: List[NodeHandle]` | Every handle this provider created; used by log scanner |
 | `create_shard(config) -> List[NodeHandle]` | Spin up bootstrap + validators + optional readonly |
-| `add_node(network, node_config, bootstrap, signing_record_of=None) -> NodeHandle` | Attach a joiner or observer (role taken from `node_config.role` — `JOINER` or `READONLY`). READONLY adds `--heartbeat-disabled` and skips validator-identity flags. A joiner given `signing_record_of` starts from a copy of that node's signing record. |
+| `add_node(network, node_config, bootstrap, signing_record_of=None) -> NodeHandle` | Attach a joiner or observer (role taken from `node_config.role` — `JOINER` or `READONLY`). READONLY adds `--heartbeat-disabled` and skips validator-identity flags. A joiner given `signing_record_of` starts from a copy of that node's signing record; that node must have signed a block, since a node writes its record at its first signature. |
 | `remove_node(handle)` | Tear down one joiner or observer |
 | `destroy_shard(handles)` | Tear down a full shard |
 | `create_standalone(config) -> NodeHandle` | Single-node shard for isolated tests |

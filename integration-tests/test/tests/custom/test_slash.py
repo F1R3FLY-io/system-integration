@@ -1321,7 +1321,7 @@ def _give_missing(
 @pytest.mark.allow_forbidden_patterns("RecordingInvalidBlock")
 def test_twins_are_judged_alike_whichever_arrives_first(provider, timeouts) -> None:
     """v1 runs two nodes with one key, the second started from a copy of the
-    first's signing record, and each proposes a block carrying its own deploy
+    first's signing record once v1 has signed a block, and each proposes a block carrying its own deploy
     at the same sequence number, then goes quiet. v2 and v3
     receive v1's block first, and v2 builds on it; v4 receives the other
     node's block first. A node learns of a block from an announcement and
@@ -1341,6 +1341,7 @@ def test_twins_are_judged_alike_whichever_arrives_first(provider, timeouts) -> N
         v3, v4 = shard.node("validator3"), shard.node("validator4")
         ro, boot = shard.readonly, shard.boot
         start = ro.last_finalized_block().blockInfo.blockNumber
+        _attacker_block(client, v1, VALIDATOR1_ID, [v2, v3, v4, ro, boot], timeouts)
         double = shard.attach_joiner(
             ValidatorIdentity(
                 name="validator1-double",
@@ -1452,6 +1453,12 @@ def test_uneven_proposing_is_not_punished(provider, timeouts, absence: str) -> N
             finally:
                 paused.resume_all()
         else:
+            poll_until(
+                predicate=lambda: blocks_of(ro, VALIDATOR2_ID) or None,
+                timeout=timeouts.blocks(10),
+                interval=timeouts.poll_interval,
+                description="a block of v2 held by the observer before v2 stops",
+            )
             v2.stop()
             assert_chain_advances(running, start + 40, timeouts.blocks(60), label="v2 stopped")
             before = blocks_of(ro, VALIDATOR2_ID)

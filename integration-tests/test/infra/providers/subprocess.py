@@ -404,6 +404,7 @@ class SubprocessNodeHandle:
     def remove(self) -> None:
         self._stop_once()
         shutil.rmtree(self._data_dir, ignore_errors=True)
+        shutil.rmtree(signing_record_path(self._data_dir).parent, ignore_errors=True)
 
     # ── Resource usage ──────────────────────────────────────────────
 
@@ -970,6 +971,9 @@ class SubprocessProvider:
         try:
             handle.stop()
             shutil.move(str(handle.data_dir), str(target))
+            signing = signing_record_path(handle.data_dir).parent
+            if signing.exists():
+                shutil.move(str(signing), str(signing_record_path(target).parent))
         except Exception as exc:
             logger.warning(
                 "Could not keep the data of %s at %s (%s: %s); it stays at %s",

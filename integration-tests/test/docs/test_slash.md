@@ -46,7 +46,7 @@ After each slash: it finalizes on every running node; finalized stake and the co
 
 Two nodes receive an equivocator's twins in opposite orders. The verdicts on the twins differ by node, and everything that follows from them must not.
 
-v1 is the attacker and runs two nodes with one key: v1 and a joiner, `validator1-double`, with its heartbeat disabled. The joiner starts from a copy of v1's signing record (`attach_joiner(..., signing_record_of=v1)`), as a second node of one validator would; without it, the joiner knows a restore dropped its key's latest blocks and holds its proposals until its peers commit to them. Each node proposes a block that carries its own deploy at the same sequence number, so the node makes both twins. A node learns of a block from an announcement and then asks the announcer for it. So the test pauses every node that holds a twin while it gives that twin to another node, and each node's order is exact:
+v1 is the attacker and runs two nodes with one key: v1 and a joiner, `validator1-double`, with its heartbeat disabled. Once v1 has signed a block, the joiner starts from a copy of v1's signing record (`attach_joiner(..., signing_record_of=v1)`), as a second node of one validator would; without it, the joiner knows a restore dropped its key's latest blocks and holds its proposals until its peers commit to them. Each node proposes a block that carries its own deploy at the same sequence number, so the node makes both twins. A node learns of a block from an announcement and then asks the announcer for it. So the test pauses every node that holds a twin while it gives that twin to another node, and each node's order is exact:
 
 1. Every node except v1 is paused. v1 proposes a block, the test fetches it, and v1 is paused for the rest of the test.
 2. The second node runs and proposes the twin at the same sequence number. The test fetches it, and the second node is paused for the rest of the test.
@@ -65,6 +65,8 @@ v2 stays silent for 40 blocks while the others propose, then returns. The test i
 | `paused` | paused, then resumed |
 | `restored-with-record` | stopped, its data wiped, started again with its signing record; it restores from its peers |
 | `restored-without-record` | stopped, its data and its signing record wiped, started again; it restores from its peers |
+
+A restored v2 is stopped only once the observer holds a block of it, so it has signed before the stop.
 
 Nobody is slashed, stake and the committee are unchanged on every node, and v2 gets blocks finalized again. A restored v2's first block is above every block of it that the observer held before the stop (`infra/restore.assert_sequence_resumed`). It carries a `Recovery` statement only without its record, and then the statement recovered to v2's latest block, which its peers held.
 
