@@ -119,6 +119,16 @@ class NodeHandle(typing_extensions.Protocol):
         """Restart the node (Docker restart / K8s pod delete)."""
         ...
 
+    def start(self) -> None:
+        """Start a stopped node with the configuration it was created with."""
+        ...
+
+    def wipe(self, keep_signing_record: bool) -> None:
+        """Delete a stopped node's data, and its signing record unless
+        ``keep_signing_record``; a validator started again restores from its
+        peers, as an operator's restore does."""
+        ...
+
     def pause(self) -> None:
         """Pause the node to simulate network partition.
 

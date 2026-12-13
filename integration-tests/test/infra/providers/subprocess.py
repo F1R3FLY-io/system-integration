@@ -124,6 +124,12 @@ def _parse_ps_time(value: str) -> float:
         return 0.0
 
 
+def signing_record_path(data_dir: Path) -> Path:
+    """The signing record of the node whose data directory is ``data_dir``:
+    beside it, so removing the data leaves the record."""
+    return data_dir.parent / f"{data_dir.name}-signing" / "record"
+
+
 class SubprocessNodeHandle:
     """Handle to a node spawned as a host process by SubprocessProvider."""
 
@@ -322,7 +328,16 @@ class SubprocessNodeHandle:
     def restart(self) -> None:
         """Stop the process, then re-spawn with the same args/env."""
         self._stop_once()
-        # Re-open log file in append mode so the restart history is kept.
+        self.start()
+
+    def start(self) -> None:
+        """Spawn a stopped node again with the same args/env, appending to its
+        log, once every port it listens on is free again: a port its previous
+        process served can stay in TIME_WAIT, which the node's bind refuses."""
+        if self.is_running():
+            raise RuntimeError(f"{self._name} is running")
+        for port in self._listen_ports():
+            PortAllocator.wait_for_port_free(port)
         self._log_fh = open(self._log_path, "a")
         self._proc = subprocess.Popen(
             self._spawn_args,
@@ -331,6 +346,28 @@ class SubprocessNodeHandle:
             env=self._spawn_env,
             start_new_session=True,
         )
+
+    def _listen_ports(self) -> List[int]:
+        """The ports the node's own command line has it listen on."""
+        flags = {
+            "--protocol-port",
+            "--api-port-grpc-external",
+            "--api-port-grpc-internal",
+            "--api-port-http",
+            "--api-port-admin-http",
+            "--discovery-port",
+        }
+        args = self._spawn_args
+        return [int(args[i + 1]) for i, arg in enumerate(args[:-1]) if arg in flags]
+
+    def wipe(self, keep_signing_record: bool) -> None:
+        """Delete a stopped node's data, and its signing record unless kept."""
+        if self.is_running():
+            raise RuntimeError(f"{self._name} must be stopped before its data is wiped")
+        shutil.rmtree(self._data_dir)
+        self._data_dir.mkdir()
+        if not keep_signing_record:
+            signing_record_path(self._data_dir).unlink()
 
     def _stop_once(self) -> None:
         """SIGTERM the process group; escalate to SIGKILL after 30s."""
@@ -639,7 +676,7 @@ class SubprocessProvider:
         return {"SIGNING_RECORD_PATH": str(self._signing_record_path(subdir))}
 
     def _signing_record_path(self, subdir: str) -> Path:
-        return self._session_root / f"{subdir}-signing" / "record"
+        return signing_record_path(self._session_root / subdir)
 
     def _copy_signing_record(self, source: SubprocessNodeHandle, subdir: str) -> None:
         """Start the node whose data directory is ``subdir`` from a copy of

@@ -61,6 +61,7 @@ from ...infra.assertions import (
     assert_all_deploys_finalized_on_all_nodes,
     assert_block_finalized_on_all_nodes,
     assert_bonds_map_consistent_across_nodes,
+    assert_fresh_observer_syncs,
 )
 from ...infra.config import ShardConfig
 from ...infra.keys import (
@@ -749,81 +750,4 @@ def test_bonding_validators(bonding_shard, timeouts) -> None:
     # for the forward-horizon rspace history sync. Reporting is
     # disabled globally for integration tests via conf/rust.conf to
     # work around f1r3node#509.
-    observer = bonding_shard.attach_observer()
-
-    # Don't pin a target block hash from v1 at attach time — observer
-    # and v1 finalize independently after observer reaches Running, and
-    # drift several blocks apart (observer is readonly = no proposer
-    # back-pressure; v1 produces blocks faster than observer ingests
-    # via gossip). Equilibrium drift depends on shard load; under this
-    # test's bg-load-into-Phase-A config, observed drift is 3-7 blocks
-    # at steady state. Wait for observer to catch up to a reasonable
-    # window of v1, then use observer's current LFB block for the
-    # cross-node consistency check.
-    lfb_drift_tolerance = 10
-
-    def _observer_caught_up():
-        v1_n = v1.last_finalized_block().blockInfo.blockNumber
-        obs_n = observer.last_finalized_block().blockInfo.blockNumber
-        return abs(v1_n - obs_n) <= lfb_drift_tolerance
-
-    poll_until(
-        _observer_caught_up,
-        timeout=timeouts.finalization * 4,
-        interval=3.0,
-        description=f"observer LFB within {lfb_drift_tolerance} blocks of v1 LFB",
-    )
-
-    observer_lfb = observer.last_finalized_block().blockInfo
-    expected_bonds_5 = {b.validator: parse_amount(b.stake) for b in observer_lfb.bonds}
-    assert len(expected_bonds_5) == 5, (
-        f"Phase C: observer LFB #{observer_lfb.blockNumber} has "
-        f"{len(expected_bonds_5)} bonds, expected 5: "
-        f"{sorted(expected_bonds_5)}"
-    )
-
-    # v1 must have observer's LFB block too — asserts cross-node block
-    # propagation (not just LFB advancement) for the post-bonded shape.
-    wait_for_block_visible(
-        v1,
-        observer_lfb.blockHash,
-        timeout=timeouts.finalization * 2,
-    )
-    assert_block_finalized_on_all_nodes(
-        [v1, observer],
-        observer_lfb.blockHash,
-        timeout=timeouts.finalization * 3,
-    )
-    assert_bonds_map_consistent_across_nodes(
-        [v1, observer],
-        observer_lfb.blockHash,
-        expected_bonds_5,
-    )
-
-    # Observer must keep up after sync — drift can spike transiently
-    # under load (5 active producers vs single readonly gossip ingest)
-    # but should converge back to tolerance within a settle window.
-    # Poll instead of sleep+assert: catches the "synced then stalled"
-    # case while tolerating transient drift.
-    def _drift_within_tolerance():
-        o = observer.last_finalized_block().blockInfo.blockNumber
-        v = v1.last_finalized_block().blockInfo.blockNumber
-        return abs(v - o) <= lfb_drift_tolerance
-
-    poll_until(
-        _drift_within_tolerance,
-        timeout=timeouts.finalization * 3,
-        interval=3.0,
-        description=(f"observer LFB drift converges to within {lfb_drift_tolerance} blocks of v1"),
-    )
-
-    observer_now = observer.last_finalized_block().blockInfo.blockNumber
-    v1_now = v1.last_finalized_block().blockInfo.blockNumber
-
-    logging.info(
-        "Phase C: observer %s LFS-synced; LFB #%d (v1 #%d, drift %d block(s))",
-        observer.name,
-        observer_now,
-        v1_now,
-        v1_now - observer_now,
-    )
+    assert_fresh_observer_syncs(bonding_shard, v1, 5, timeouts, label="Phase C")

@@ -473,5 +473,25 @@ class Node:
         self.close()
         self._handle.restart()
 
+    def stop(self) -> None:
+        self.close()
+        self._handle.stop()
+
+    def start(self, timeout: float) -> None:
+        """Start a stopped node and wait until it is running."""
+        from .polling import wait_for_node_running
+
+        self._handle.start()
+        wait_for_node_running(
+            get_logs=self._handle.logs,
+            is_running=self._handle.is_running,
+            node_name=self.name,
+            timeout=timeout,
+            status_url=f"http://{self.grpc_host}:{self.ports.http}/api/status",
+        )
+
+    def wipe(self, keep_signing_record: bool) -> None:
+        self._handle.wipe(keep_signing_record)
+
     def __repr__(self) -> str:
         return f"Node({self.name}, role={self._role.value})"

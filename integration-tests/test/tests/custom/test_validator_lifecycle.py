@@ -47,6 +47,7 @@ from ...infra.assertions import (
     assert_chain_advances,
     assert_deploy_block_finalized_on_all_nodes,
     assert_deploy_errored,
+    assert_fresh_observer_syncs,
     await_balance_converges_on_all_nodes,
     collect_forensics,
     common_finalized_anchor,
@@ -1301,6 +1302,11 @@ def _run_lifecycle(shard, v1, v2, v3, ro, v4_pk, v5_pk, v6_pk, bg, timeouts) -> 
         shard.all_nodes, sb.blockInfo.blockHash, sb_bonds, timeout=timeouts.finalization * 3
     )
     logging.info("Phase 5: epoch-move shrank V4,V5 out + V6 active; FS bonds node-identical")
+    # A node joining now restores across a committee that changed since
+    # genesis: its anchor's proof follows the recorded committee handoffs.
+    assert_fresh_observer_syncs(
+        shard, v1, len(expected_post_shrink), timeouts, label="Phase 5 observer"
+    )
 
     # ── Phase 6: reward window 2 — withdrawn V4,V5 frozen; V6,genesis accrue ──
     # Self-driven netPhlo again (dedicated reward vault). Active validators (V6,

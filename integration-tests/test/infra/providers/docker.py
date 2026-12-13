@@ -51,6 +51,8 @@ logger = logging.getLogger(__name__)
 # Bootstrap private key — same across all shards (matches shipped certs)
 _BOOTSTRAP_PRIVATE_KEY = "5f668a7ee96d944a4494cc947e4005e172d7ab3461ee5538f1f2a45a835e9657"
 
+_NODE_DATA_DIR = "/var/lib/rnode"
+
 # rnode hardcodes 40400-40405 for its listen sockets (transport / ext gRPC /
 # int gRPC / HTTP / discovery / admin). The Linux default ephemeral range
 # (32768-60999) overlaps with these — an outbound TCP from rnode at startup
@@ -794,6 +796,50 @@ class DockerNodeHandle:
         # flush LMDB state to disk under load. Tests that recreate against
         # the same volume (e.g. token-config drift) rely on this.
         _docker("stop", "-t", "30", self._name)
+
+    def start(self) -> None:
+        _docker("start", self._name, check=True)
+
+    def _volume_at(self, destination: str) -> str:
+        """The named volume mounted at ``destination`` in this container."""
+        result = _docker(
+            "inspect",
+            "-f",
+            f'{{{{range .Mounts}}}}{{{{if eq .Destination "{destination}"}}}}'
+            f"{{{{.Name}}}}{{{{end}}}}{{{{end}}}}",
+            self._name,
+            check=True,
+        )
+        volume = result.stdout.strip()
+        if not volume:
+            raise RuntimeError(f"{self._name} mounts no named volume at {destination}")
+        return volume
+
+    def wipe(self, keep_signing_record: bool) -> None:
+        """Empty a stopped node's data volume, and its signing-record volume
+        unless kept. Only the named volumes are mounted, so the conf, genesis
+        and certificate files bound into the data directory stay."""
+        state = _docker("inspect", "-f", "{{.State.Running}}", self._name, check=True)
+        if state.stdout.strip() != "false":
+            raise RuntimeError(f"{self._name} must be stopped before its data is wiped")
+        destinations = [_NODE_DATA_DIR] + ([] if keep_signing_record else [SIGNING_RECORD_DIR])
+        for destination in destinations:
+            _docker(
+                "run",
+                "--rm",
+                "--user",
+                "root",
+                "-v",
+                f"{self._volume_at(destination)}:/wiped",
+                "--entrypoint",
+                "find",
+                resolve_node_image(),
+                "/wiped",
+                "-mindepth",
+                "1",
+                "-delete",
+                check=True,
+            )
 
     def remove(self) -> None:
         _docker("rm", "-f", self._name)
