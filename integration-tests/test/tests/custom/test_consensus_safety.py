@@ -549,10 +549,9 @@ def test_epoch_transition_under_heartbeat(provider, timeouts) -> None:
 
         # Bond the joiner via PoS contract (deploy on V1). The dominant
         # stake is load-bearing: after activation V4 holds ~99.998% of
-        # total weight, so finalization past the boundary is impossible
-        # unless the bond applied, activation fired, AND the fresh
-        # joiner's heartbeat participates — the LFB target below proves
-        # the whole chain, not just non-stall.
+        # total weight, so finality past V4's first block proves the bond
+        # applied, activation fired, AND the fresh joiner's heartbeat
+        # participates.
         joiner_bond = 10_000_000
         logging.info("Bonding joiner via PoS contract...")
         bond_deploy_id = v1.deploy_rho_file(
@@ -630,18 +629,31 @@ def test_epoch_transition_under_heartbeat(provider, timeouts) -> None:
             )
             logging.info("Joiner active with stake %d", active_bonds[VALIDATOR4_ID.public_hex])
 
-            # With V4 holding ~99.998% of stake, the LFB target above is
-            # unreachable unless V4 voted — so a produced block must exist.
-            latest_blocks = v1.get_blocks(20)
-            joiner_blocks = [
-                b.blockNumber for b in latest_blocks if b.sender == VALIDATOR4_ID.public_hex
-            ]
-            assert joiner_blocks, (
-                f"Joiner produced no blocks in the latest {len(latest_blocks)} despite "
-                f"finalization past the activation boundary — activation without "
-                f"participation should be impossible at this stake weight"
+            # A block finalizes under the committee of its floor, so the LFB
+            # target can be reached before V4's stake counts, and a validator
+            # new to the chain recovers before it signs its first block. Wait
+            # for V4's first block and for V1 to finalize it: with ~99.998% of
+            # the stake, finality past it needs V4's votes.
+            def _joiner_blocks():
+                blocks = [b for b in v1.get_blocks(20) if b.sender == VALIDATOR4_ID.public_hex]
+                return blocks or None
+
+            joiner_blocks = poll_until(
+                predicate=_joiner_blocks,
+                timeout=timeouts.finalization * 3,
+                interval=3.0,
+                description="a block of the activated joiner",
             )
-            logging.info("Joiner activated and produced blocks: %s", joiner_blocks)
+            first = min(joiner_blocks, key=lambda b: b.blockNumber)
+            poll_until(
+                predicate=lambda: v1.is_finalized(first.blockHash) or None,
+                timeout=timeouts.finalization * 3,
+                interval=3.0,
+                description=f"V1 finalizing the joiner's block #{first.blockNumber}",
+            )
+            logging.info(
+                "Joiner activated and produced blocks: %s", [b.blockNumber for b in joiner_blocks]
+            )
 
             logging.info("Epoch transition under heartbeat test passed")
     finally:
