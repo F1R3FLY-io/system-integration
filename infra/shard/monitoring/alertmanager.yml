@@ -1,0 +1,15 @@
+# The webhook URL is a secret, so it is never in cloud-init (instance metadata,
+# OpenTofu state). scripts/shard-push.sh --alert-webhook-file copies it to the
+# driver; until it does, alerts evaluate and show in Prometheus but are not sent.
+route:
+  receiver: discord
+  group_by: [alertname, instance]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 1h
+
+receivers:
+  - name: discord
+    discord_configs:
+      - webhook_url_file: /etc/alertmanager/secrets/discord-webhook
+        send_resolved: true

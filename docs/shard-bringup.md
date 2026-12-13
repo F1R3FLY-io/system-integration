@@ -13,6 +13,7 @@ The pieces:
 | `scripts/shard-setup.sh` | keys, the genesis pair, one `.env.shard` per host |
 | `scripts/shard-push.sh` | ships compose, conf, genesis and env to every host |
 | `scripts/shard-health.sh` | differential health across the whole fleet |
+| `scripts/shard-alert-webhook.sh` | installs the Discord webhook the driver's alerts go to |
 | `conf/shard.conf` | the node config every host mounts |
 | `compose/f1r3node-rust-{boot,validator,readonly}.yml` | one role per file |
 
@@ -106,6 +107,19 @@ runs cAdvisor for per-container memory, CPU and I/O; the driver runs Prometheus
 validator's deploy-queue `/queue/metrics` and every cAdvisor from first boot,
 so the record starts before genesis. The scrape targets are rendered from the
 run's `nodes`, so changing the topology replaces the driver and its history.
+
+Alerts are evaluated from first boot too (`infra/shard/monitoring/alerts.yml`):
+finality stalled, a node or host unreachable, a node container above 80% of its
+memory limit (or of host memory when unlimited), a node restarted or OOM-killed,
+and the cold-GC mutex held over a minute applying retirements. The driver's
+Alertmanager sends them to a Discord webhook, which is a secret and so never
+travels in cloud-init. Install it once the driver is up and **before genesis**:
+an alert that fires while no webhook is installed fails and is re-sent only
+hourly.
+
+```bash
+./scripts/shard-alert-webhook.sh --shard <run> --webhook-file <mode-600 file holding the URL>
+```
 
 To run a shard with no off-VCN client, remove the two `0.0.0.0/0` TCP rules from
 `oci_core_security_list.shard` and the two matching lines from
@@ -209,11 +223,12 @@ advance between the first and last sample. Two samples are the minimum that
 distinguishes a live chain from a wedged one — a wedged chain also shows every
 node in agreement.
 
-Prometheus and Grafana listen on the driver's loopback only. Reach them through
-an SSH tunnel, then open `http://localhost:9090` and `http://localhost:3000`:
+Prometheus, Alertmanager and Grafana listen on the driver's loopback only. Reach
+them through an SSH tunnel, then open `http://localhost:9090`,
+`http://localhost:9093` and `http://localhost:3000`:
 
 ```bash
-ssh -L 9090:localhost:9090 -L 3000:localhost:3000 ubuntu@<driver public ip>
+ssh -L 9090:localhost:9090 -L 9093:localhost:9093 -L 3000:localhost:3000 ubuntu@<driver public ip>
 ```
 
 Per node, from `http://localhost:40403/api/status`:

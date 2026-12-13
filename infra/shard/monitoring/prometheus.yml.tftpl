@@ -6,6 +6,12 @@ global:
 
 rule_files:
   - /etc/prometheus/rules.yml
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
 
 # Targets are the run's node hostnames, fully qualified in the VCN's DNS so
 # resolution from inside a container does not depend on a search domain. Job

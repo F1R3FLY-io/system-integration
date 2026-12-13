@@ -49,6 +49,12 @@ write_files:
   - path: /opt/shard-monitoring/rules.yml
     content: |
       ${indent(6, prometheus_rules)}
+  - path: /opt/shard-monitoring/alerts.yml
+    content: |
+      ${indent(6, prometheus_alerts)}
+  - path: /opt/shard-monitoring/alertmanager.yml
+    content: |
+      ${indent(6, alertmanager_config)}
 %{ for path, content in grafana_provisioning ~}
   - path: /opt/shard-monitoring/grafana/provisioning/${path}
     content: |
@@ -87,6 +93,9 @@ runcmd:
     ghcr.io/google/cadvisor:0.60.6
     --docker_only=true --housekeeping_interval=15s
 %{ else ~}
+  # Holds the alert webhook once shard-push.sh copies it; readable only by the
+  # uid Alertmanager runs as inside its container.
+  - install -d -m 0700 -o 65534 -g 65534 /opt/shard-monitoring/secrets
   - docker compose -f /opt/shard-monitoring/compose.yml up -d
 %{ endif ~}
   - netfilter-persistent save

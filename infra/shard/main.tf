@@ -30,7 +30,9 @@ locals {
         nodes  = local.nodes
         domain = "${local.subnet_dns_label}.${local.shard}.oraclevcn.com"
       })
-      prometheus_rules = file("${local.monitoring_dir}/prometheus-rules.yml")
+      prometheus_rules    = file("${local.monitoring_dir}/prometheus-rules.yml")
+      prometheus_alerts   = file("${path.module}/monitoring/alerts.yml")
+      alertmanager_config = file("${path.module}/monitoring/alertmanager.yml")
       grafana_provisioning = {
         for f in fileset("${local.monitoring_dir}/grafana/provisioning", "**") :
         f => file("${local.monitoring_dir}/grafana/provisioning/${f}")
