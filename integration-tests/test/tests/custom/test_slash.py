@@ -108,13 +108,13 @@ def _live_shard(
     if isinstance(provider, DockerProvider) and sys.platform != "linux":
         pytest.skip("Docker containers reach the test process only with native Linux networking")
     if (
-        not hasattr(crypto, "block_commitment")
+        not hasattr(crypto, "equivocation_slash")
         or not hasattr(crypto, "commitment_hash")
         or "chainId" not in Header.DESCRIPTOR.fields_by_name
-        or not {"first", "second"}
+        or not {"first", "second", "firstLink", "secondLink"}
         <= set(SlashSystemDeployDataProto.DESCRIPTOR.fields_by_name.keys())
     ):
-        pytest.fail("The slashing suite requires a pyf1r3fly build with signed block commitments")
+        pytest.fail("The slashing suite requires a pyf1r3fly build with linked slash evidence")
     config = ShardConfig(
         bonds=_BONDS,
         heartbeat=True,
@@ -259,8 +259,14 @@ def _next_block(latest: BlockMessage, sender) -> BlockMessage:
     """``sender``'s next block after ``latest``, its latest block: one sequence
     number on, built on ``latest`` alone, with a deploy no block carries. Once
     sent, the sender cannot sign another block at that sequence number without
-    equivocating."""
+    equivocating.
+
+    It carries none of ``latest``'s statements: the node judges statements
+    before it replays a block, so a committee handoff copied from ``latest``
+    would be the verdict instead of the offence the test sends. A block need
+    not carry a handoff its floor calls for."""
     block = _copy(latest)
+    del block.body.statements[:]
     block.seqNum = latest.seqNum + 1
     block.body.state.blockNumber = latest.body.state.blockNumber + 1
     block.header.ClearField("parentsHashList")
@@ -291,17 +297,10 @@ def _evidence(a: BlockMessage, b: BlockMessage) -> Evidence:
 
 def _slash_deploy(a: BlockMessage, b: BlockMessage, issuer) -> ProcessedSystemDeployProto:
     """A slash whose evidence is the commitments of ``a`` and ``b``, ordered by
-    the hash each commits to."""
-    first, second = sorted(
-        (crypto.block_commitment(a), crypto.block_commitment(b)), key=crypto.commitment_hash
-    )
+    the hash each commits to, each with the previous block it names."""
     return ProcessedSystemDeployProto(
         systemDeploy=SystemDeployDataProto(
-            slashSystemDeploy=SlashSystemDeployDataProto(
-                issuerPublicKey=bytes.fromhex(issuer.public_hex),
-                first=first,
-                second=second,
-            )
+            slashSystemDeploy=crypto.equivocation_slash(a, b, bytes.fromhex(issuer.public_hex))
         ),
     )
 
@@ -1269,8 +1268,9 @@ def _give_missing(
 @pytest.mark.timeout(2400)
 @pytest.mark.allow_forbidden_patterns("RecordingInvalidBlock")
 def test_twins_are_judged_alike_whichever_arrives_first(provider, timeouts) -> None:
-    """v1 runs two nodes with one key, and each proposes a block carrying its
-    own deploy at the same sequence number, then goes quiet. v2 and v3
+    """v1 runs two nodes with one key, the second started from a copy of the
+    first's signing record, and each proposes a block carrying its own deploy
+    at the same sequence number, then goes quiet. v2 and v3
     receive v1's block first, and v2 builds on it; v4 receives the other
     node's block first. A node learns of a block from an announcement and
     then asks the announcer for it, so a node receives a block only from the
@@ -1296,6 +1296,7 @@ def test_twins_are_judged_alike_whichever_arrives_first(provider, timeouts) -> N
                 public_hex=VALIDATOR1_ID.public_hex,
             ),
             cli_options={"--heartbeat-disabled": "", **_EPOCH_LENGTH},
+            signing_record_of=v1,
         )
         lfb_info = ro.last_finalized_block().blockInfo
         lfb = lfb_info.blockHash

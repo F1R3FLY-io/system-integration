@@ -1267,6 +1267,30 @@ class DockerProvider:
         self._registry.register_volume(signing_volume)
 
     @staticmethod
+    def _copy_signing_record(source: "DockerNodeHandle", data_volume: str, image: str) -> None:
+        """Copy ``source``'s signing record into the signing-record volume of
+        the node whose data volume is ``data_volume``. ``source``'s volumes are
+        mounted from its container, however the shard named them. ``source``
+        must sign nothing while the copy is made."""
+        result = _docker(
+            "run",
+            "--rm",
+            "--user",
+            "root",
+            "--volumes-from",
+            f"{source.name}:ro",
+            "-v",
+            f"{_signing_volume_for(data_volume)}:/to",
+            "--entrypoint",
+            "cp",
+            image,
+            SIGNING_RECORD_PATH,
+            "/to/record",
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"copying {source.name}'s signing record failed: {result.stderr}")
+
+    @staticmethod
     def _signing_record_args(data_volume: Optional[str]) -> List[str]:
         """``docker run`` arguments mounting a node's signing-record volume:
         the one paired with its named data volume, or an anonymous one beside
@@ -1586,6 +1610,7 @@ class DockerProvider:
         node_config: NodeConfig,
         bootstrap_handle: DockerNodeHandle,
         wait_running: bool = True,
+        signing_record_of: Optional[DockerNodeHandle] = None,
     ) -> DockerNodeHandle:
         """Add a joiner or observer node to an existing shard.
 
@@ -1597,6 +1622,8 @@ class DockerProvider:
             wait_running: If True (default), wait for the node to reach
                 Running state. Set False for tests expecting startup failure
                 (e.g. token metadata mismatch).
+            signing_record_of: A node whose signing record the joiner starts
+                from, as a copy.
         """
         role = node_config.role
         if role == NodeRole.JOINER:
@@ -1696,6 +1723,8 @@ class DockerProvider:
         self._registry.register_volume(volume_name)
         if identity:
             self._create_signing_volume(volume_name)
+            if signing_record_of is not None:
+                self._copy_signing_record(signing_record_of, volume_name, image)
 
         _ensure_no_container(node_name)
         _ensure_network(shard_network)

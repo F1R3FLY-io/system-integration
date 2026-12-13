@@ -64,6 +64,10 @@ class Node:
         self._pos_api: Optional[PosAPI] = None
 
     @property
+    def handle(self):
+        return self._handle
+
+    @property
     def name(self) -> str:
         return self._handle.name
 

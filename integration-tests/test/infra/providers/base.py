@@ -216,10 +216,13 @@ class Provider(typing_extensions.Protocol):
         shard_network: str,
         node_config: NodeConfig,
         bootstrap_handle: NodeHandle,
+        signing_record_of: Optional[NodeHandle] = None,
     ) -> NodeHandle:
         """Add a joiner/observer node to an existing shard network.
 
-        The joiner bootstraps from ``bootstrap_handle``'s address.
+        The joiner bootstraps from ``bootstrap_handle``'s address. A joiner
+        given ``signing_record_of`` starts from a copy of that node's signing
+        record.
         """
         ...
 

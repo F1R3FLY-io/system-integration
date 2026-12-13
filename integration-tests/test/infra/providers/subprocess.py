@@ -636,7 +636,21 @@ class SubprocessProvider:
         beside the data directory, so removing the data leaves the record.
         conf/rust.conf and conf/standalone-dev.conf read it; a node without a
         validator key never opens it."""
-        return {"SIGNING_RECORD_PATH": str(self._session_root / f"{subdir}-signing" / "record")}
+        return {"SIGNING_RECORD_PATH": str(self._signing_record_path(subdir))}
+
+    def _signing_record_path(self, subdir: str) -> Path:
+        return self._session_root / f"{subdir}-signing" / "record"
+
+    def _copy_signing_record(self, source: SubprocessNodeHandle, subdir: str) -> None:
+        """Start the node whose data directory is ``subdir`` from a copy of
+        ``source``'s signing record. ``source`` must sign nothing while the
+        copy is made."""
+        record = self._signing_record_path(source.data_dir.name)
+        if not record.is_file():
+            raise FileNotFoundError(f"{source.name} has no signing record at {record}")
+        target = self._signing_record_path(subdir)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(record, target)
 
     def _tls_certificate_path(self, cert_subdir: Optional[str], data_dir: Path) -> Path:
         # Without a shipped keypair the node generates one in its data dir.
@@ -1276,12 +1290,15 @@ class SubprocessProvider:
         node_config: NodeConfig,
         bootstrap_handle: SubprocessNodeHandle,
         wait_running: bool = True,
+        signing_record_of: Optional[SubprocessNodeHandle] = None,
     ) -> SubprocessNodeHandle:
         """Add a joiner or observer node to an existing shard.
 
         Role is taken from ``node_config.role``. JOINER attaches with
         validator identity (proposes); READONLY attaches without
-        identity and with ``--heartbeat-disabled`` (sync-only).
+        identity and with ``--heartbeat-disabled`` (sync-only). A joiner
+        given ``signing_record_of`` starts from a copy of that node's signing
+        record.
 
         ``shard_network`` is the synthetic network name returned by
         ``bootstrap_handle.network_name``; it isn't a real network here but
@@ -1315,6 +1332,8 @@ class SubprocessProvider:
                 f"--validator-private-key={identity.private_hex}",
             ]
         cli.extend(self._build_extra_cli(node_config))
+        if signing_record_of is not None:
+            self._copy_signing_record(signing_record_of, role_key)
 
         handle = self._spawn(
             role_key=role_key,
