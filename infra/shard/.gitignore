@@ -1,0 +1,12 @@
+# State names every resource a run created; losing it turns teardown back into
+# hand-picking resources in the Console. One directory per run under
+# terraform.tfstate.d/. Back it up, do not commit it.
+*.tfstate
+*.tfstate.*
+terraform.tfstate.d/
+.terraform/
+*.tfplan
+plan.out
+
+# Hold the tenancy OCID and per-run overrides. This repository is public.
+*.tfvars

@@ -541,6 +541,9 @@ class OpenLoopSubmitter:
         if workers < 1:
             raise ValueError("an open-loop submitter needs at least one worker")
         self._workers = workers
+        # The running schedule's counters, readable while ``run`` is still
+        # submitting.
+        self.stats: Optional[SubmitStats] = None
 
     @staticmethod
     def workers_for(rate: float, expected_submit_seconds: float = 0.5) -> int:
@@ -569,6 +572,7 @@ class OpenLoopSubmitter:
             raise ValueError("an open-loop run needs a positive rate and duration")
         total = int(rate * duration)
         stats = SubmitStats(target_rate=rate, duration=duration)
+        self.stats = stats
         lock = threading.Lock()
         start = time.time()
 

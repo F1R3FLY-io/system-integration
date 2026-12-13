@@ -1,0 +1,103 @@
+#cloud-config
+# Docker, the host firewall, host-side diagnostics and monitoring only. Every
+# repository file a node runs - the compose files, conf/shard.conf, the genesis
+# pair, .env.shard - is pushed from one workstation by scripts/shard-push.sh, so
+# the fleet cannot drift the way a per-host git checkout does.
+#
+# Rendered per role: a "node" host runs cAdvisor for per-container usage; the
+# "driver" runs Prometheus and Grafana, scraping every node from first boot.
+
+package_update: true
+packages:
+  - ca-certificates
+  - curl
+  - git
+  - jq
+  - gdb
+  - sysstat
+  - iptables-persistent
+
+write_files:
+  - path: /etc/docker/daemon.json
+    content: |
+      {
+        "log-driver": "json-file",
+        "log-opts": { "max-size": "100m", "max-file": "3" }
+      }
+  # Per-minute host history (sar -r -B -d -u) from first boot, so memory,
+  # paging and disk around a stall can be read after the fact; the packaged
+  # interval of ten minutes averages a stall away.
+  - path: /etc/systemd/system/sysstat-collect.timer.d/every-minute.conf
+    content: |
+      [Timer]
+      OnCalendar=
+      OnCalendar=*:*:00
+  # Kernel OOM kills and watchdog failures must survive the reset that a hung
+  # host needs; a volatile journal loses them with it.
+  - path: /etc/systemd/journald.conf.d/persistent.conf
+    content: |
+      [Journal]
+      Storage=persistent
+      SystemMaxUse=4G
+%{ if role == "driver" ~}
+  - path: /opt/shard-monitoring/compose.yml
+    content: |
+      ${indent(6, monitoring_compose)}
+  - path: /opt/shard-monitoring/prometheus.yml
+    content: |
+      ${indent(6, prometheus_config)}
+  - path: /opt/shard-monitoring/rules.yml
+    content: |
+      ${indent(6, prometheus_rules)}
+  - path: /opt/shard-monitoring/alerts.yml
+    content: |
+      ${indent(6, prometheus_alerts)}
+  - path: /opt/shard-monitoring/alertmanager.yml
+    content: |
+      ${indent(6, alertmanager_config)}
+%{ for path, content in grafana_provisioning ~}
+  - path: /opt/shard-monitoring/grafana/provisioning/${path}
+    content: |
+      ${indent(6, content)}
+%{ endfor ~}
+%{ endif ~}
+
+runcmd:
+  - sed -i 's/^ENABLED=.*/ENABLED="true"/' /etc/default/sysstat
+  - systemctl restart systemd-journald
+  - systemctl daemon-reload
+  - systemctl enable --now sysstat sysstat-collect.timer sysstat-summary.timer
+  - install -m 0755 -d /etc/apt/keyrings
+  - curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  - chmod a+r /etc/apt/keyrings/docker.asc
+  - echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu jammy stable" > /etc/apt/sources.list.d/docker.list
+  - apt-get update
+  - apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+  - systemctl enable --now docker
+  - usermod -aG docker ubuntu
+  # The OCI Ubuntu image ships an INPUT policy that admits SSH and little else,
+  # so an open security list alone does not make a host reachable by its peers.
+%{ if role == "node" ~}
+  - iptables -I INPUT 1 -p tcp -s ${vcn_cidr} --dport 40400:40405 -j ACCEPT
+  # Client gRPC and HTTP for callers outside the VCN, such as a load driver or
+  # block explorer. Matches the security list's two public rules.
+  - iptables -I INPUT 1 -p tcp --dport 40401 -j ACCEPT
+  - iptables -I INPUT 1 -p tcp --dport 40403 -j ACCEPT
+  # cAdvisor, scraped by the driver's Prometheus from inside the VCN only.
+  - iptables -I INPUT 1 -p tcp -s ${vcn_cidr} --dport 8080 -j ACCEPT
+  - >-
+    docker run -d --name cadvisor --restart unless-stopped --privileged
+    -p 8080:8080
+    -v /:/rootfs:ro -v /var/run:/var/run:ro -v /sys:/sys:ro
+    -v /var/lib/docker/:/var/lib/docker:ro
+    ghcr.io/google/cadvisor:0.60.6
+    --docker_only=true --housekeeping_interval=15s
+%{ else ~}
+  # Holds the alert webhook once shard-push.sh copies it; readable only by the
+  # uid Alertmanager runs as inside its container.
+  - install -d -m 0700 -o 65534 -g 65534 /opt/shard-monitoring/secrets
+  - docker compose -f /opt/shard-monitoring/compose.yml up -d
+%{ endif ~}
+  - netfilter-persistent save
+  - install -d -o ubuntu -g ubuntu /home/ubuntu/system-integration
+  - touch /var/lib/cloud/instance/f1r3fly-node-ready

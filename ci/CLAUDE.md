@@ -77,7 +77,7 @@ sudo systemctl status actions-runner
 sudo systemctl restart actions-runner
 sudo journalctl -u actions-runner -f
 
-# Docker cleanup (runs daily at 03:00 UTC via cron)
+# Docker cleanup (runs hourly via root cron)
 sudo /usr/local/bin/ci-cleanup.sh
 ```
 

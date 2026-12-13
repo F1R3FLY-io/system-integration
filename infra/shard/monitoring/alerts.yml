@@ -1,0 +1,65 @@
+groups:
+  - name: shard
+    rules:
+      # Validators record the last finalized block each time they build one, so
+      # under load the highest value across them is the chain's finalized height.
+      - alert: FinalityStalled
+        expr: |
+          max(block_creator_deploy_admission_last_finalized)
+            - max(block_creator_deploy_admission_last_finalized offset 3m) <= 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "Finalized height has not advanced for 4 minutes (at {{ $value }} blocks of progress)"
+
+      - alert: NodeUnreachable
+        expr: up{job="f1r3node"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} node metrics unreachable for 2 minutes"
+
+      # cAdvisor runs beside the node; losing it as well means the host itself.
+      - alert: HostUnreachable
+        expr: up{job="cadvisor"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} host unreachable for 2 minutes"
+
+      # Against the container's limit when one is set, otherwise host memory.
+      - alert: NodeMemoryHigh
+        expr: |
+          (
+            container_memory_working_set_bytes{name=~"rnode\\..*"}
+              / (container_spec_memory_limit_bytes{name=~"rnode\\..*"} > 0)
+          ) > 0.8
+          or
+          (
+            container_memory_working_set_bytes{name=~"rnode\\..*"}
+              / on(instance) group_left() machine_memory_bytes
+          ) > 0.8
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} {{ $labels.name }} at {{ $value | humanizePercentage }} of its memory"
+
+      - alert: NodeRestarted
+        expr: changes(container_start_time_seconds{name=~"rnode\\..*"}[5m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} {{ $labels.name }} restarted"
+
+      - alert: NodeOomKilled
+        expr: increase(container_oom_events_total{name=~"rnode\\..*"}[5m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} {{ $labels.name }} was OOM-killed"
+
+      # Checkpoints wait while a retention advance applies under the cold-GC
+      # mutex; a minute of that within ten is a finality stall in the making.
+      - alert: ColdGcApplyLong
+        expr: increase(cold_gc_mu_hold_seconds_sum{op="retention_apply"}[10m]) > 60
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} held the cold-GC mutex {{ $value | humanizeDuration }} applying retirements in 10 minutes"
