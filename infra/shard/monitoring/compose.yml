@@ -18,6 +18,8 @@ services:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=30d
+      # TSDB snapshots for scripts/shard-collect.sh; loopback-only like the UI.
+      - --web.enable-admin-api
 
   alertmanager:
     image: prom/alertmanager:v0.35.1

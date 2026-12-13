@@ -86,3 +86,5 @@ services/f1r3node-rust
 # .env.shard files. Never commit either tree.
 genesis-shard/
 shard-keys/
+# Evidence scripts/shard-collect.sh pulls from a run's hosts.
+shard-evidence/

@@ -81,6 +81,7 @@ poetry run shardctl down
 │   ├── shard-push.sh           # Ship compose, conf, genesis and env to every node host
 │   ├── shard-health.sh         # Differential fleet health across every node of a shard
 │   ├── shard-alert-webhook.sh  # Install the Discord webhook a shard run's alerts go to
+│   ├── shard-collect.sh        # Pull a shard run's logs, host history and metrics before teardown
 │   ├── shard-monitor.sh        # Cron health monitor + webhook alerting for a long-lived shard
 │   └── setup-hooks.sh          # Install the pre-commit / pre-push hooks
 ├── COMPOSE_STRUCTURE.md        # Canonical compose reference

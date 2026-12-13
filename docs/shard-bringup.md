@@ -14,6 +14,7 @@ The pieces:
 | `scripts/shard-push.sh` | ships compose, conf, genesis and env to every host |
 | `scripts/shard-health.sh` | differential health across the whole fleet |
 | `scripts/shard-alert-webhook.sh` | installs the Discord webhook the driver's alerts go to |
+| `scripts/shard-collect.sh` | pulls the run's evidence to the workstation; run before teardown |
 | `conf/shard.conf` | the node config every host mounts |
 | `compose/f1r3node-rust-{boot,validator,readonly}.yml` | one role per file |
 
@@ -124,7 +125,7 @@ hourly.
 To run a shard with no off-VCN client, remove the two `0.0.0.0/0` TCP rules from
 `oci_core_security_list.shard` and the two matching lines from
 `cloud-init.yml.tftpl` before the first apply. Editing cloud-init later puts
-every instance in the plan; see §7.
+every instance in the plan; see §8.
 
 ## 2. Genesis material
 
@@ -260,9 +261,28 @@ A correct node emits **zero** WARN or ERROR. A *joining* node emits around 100
 WARN/min and is healthy — it has no history, so it has gapped height maps and
 unheld parents.
 
-## 6. Teardown
+## 6. Collect evidence
 
 ```bash
+./scripts/shard-collect.sh --shard <run>
+```
+
+Pulls into `shard-evidence/<run>/` (gitignored): from each node host its node
+log files, container logs, full and kernel journal, per-minute sysstat history,
+container state (restart count, `OOMKilled`) with keys stripped, status and
+metrics; from the driver a Prometheus snapshot and the harness's output
+(`--driver-runs`, default `~/runs`). Log files accumulate across pulls and only
+those changed since the last one are copied, so run it whenever something
+worth keeping happens, not just at the end.
+
+## 7. Teardown
+
+**Collect first.** `tofu destroy` deletes every disk, and with them every log
+and the Prometheus history; an earlier shard's evidence was lost exactly this
+way.
+
+```bash
+./scripts/shard-collect.sh --shard <run>
 cd infra/shard
 TF_WORKSPACE=<run> tofu destroy
 tofu workspace delete <run>                # only once destroy has emptied the state
@@ -273,7 +293,7 @@ out of the Console one at a time — which is what an earlier shard's removal
 was, down to four leftover ingress rules in a shared security list. Then remove
 the run's `genesis-shard/<run>/` and `shard-keys/<run>/`.
 
-## 7. Changing client access on a running shard
+## 8. Changing client access on a running shard
 
 Two layers must agree, and they are changed separately.
 
