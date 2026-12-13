@@ -146,6 +146,14 @@ losing one host does not expose the rest of the shard.
 `${VAR:?message}`, so a missing value stops compose with a message naming it
 rather than selecting a default — a default `GENESIS_DIR` would quietly point a
 new shard at the test shard's genesis, whose `bonds.txt` names committed keys.
+
+The one optional variable is `F1R3FLY_NODE_MEM_LIMIT`, on all three roles. Empty
+or unset leaves the node container unlimited; a size such as `12g` bounds it,
+swap included, so an out-of-memory kill restarts the container and is recorded
+as `OOMKilled` instead of the host thrashing until it stops answering. The limit
+counts LMDB's page cache, so a node near it reclaims cache earlier than an
+unbounded one. `scripts/shard-setup.sh --node-mem-limit <size>` writes it into
+every env file of the run.
 `.env.shard.example` is the annotated template; `.env.shard` itself is
 gitignored.
 

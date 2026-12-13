@@ -111,7 +111,10 @@ every instance in the plan; see §7.
   --validators 4 --observers 2 --faucets 2 --dev-wallets 2
 ```
 
-`--validators` and `--observers` must match the run's `nodes`. Writes validator
+`--validators` and `--observers` must match the run's `nodes`. Add
+`--node-mem-limit 12g` (on 16 GB hosts) to bound each node container below the
+host's memory: a node that runs away is then killed and restarted inside its own
+cgroup and recorded as `OOMKilled`, while the host stays reachable. Writes validator
 and ceremony keys to `shard-keys/<run>/`, the genesis pair to
 `genesis-shard/<run>/`, and a `.env.shard` per host at mode 600. Both trees are
 gitignored.

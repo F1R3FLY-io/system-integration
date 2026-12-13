@@ -45,7 +45,7 @@ while [ $# -gt 0 ]; do
     --registry-user)       REGISTRY_USER="${2:-}"; shift 2 ;;
     --registry-token-file) REGISTRY_TOKEN_FILE="${2:-}"; shift 2 ;;
     --network-id)          NETWORK_ID="${2:-}"; shift 2 ;;
-    -h|--help)      sed -n '2,14p' "$0"; exit 0 ;;
+    -h|--help)      sed -n '2,20p' "$0"; exit 0 ;;
     *)              die "unknown argument: $1" ;;
   esac
 done

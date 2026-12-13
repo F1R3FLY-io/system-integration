@@ -8,6 +8,9 @@
 #
 #   ./shard-setup.sh --shard shard02 --network-id f1r3fly-shard02
 #
+# --node-mem-limit <size> (e.g. 12g) writes the node container's memory limit
+# into every env file; without it the node runs unlimited.
+#
 # Re-running reuses existing keys rather than regenerating them: new keys after
 # genesis would produce validators absent from the bond set. Replacing the
 # genesis pair of a shard that has already run requires --force.
@@ -25,6 +28,7 @@ VALIDATORS=3
 OBSERVERS=1
 FAUCETS=0
 DEV_WALLETS=0
+NODE_MEM_LIMIT=""
 
 # Genesis balances. The operator vault is the faucet that funds joiners, since
 # genesis funds no joiner key; the rest cover their own deploy costs. Bonding
@@ -50,8 +54,9 @@ while [ $# -gt 0 ]; do
     --observers)    OBSERVERS="${2:-}"; shift 2 ;;
     --faucets)      FAUCETS="${2:-}"; shift 2 ;;
     --dev-wallets)  DEV_WALLETS="${2:-}"; shift 2 ;;
+    --node-mem-limit) NODE_MEM_LIMIT="${2:-}"; shift 2 ;;
     --force)      FORCE=yes; shift ;;
-    -h|--help)    sed -n '2,14p' "$0"; exit 0 ;;
+    -h|--help)    sed -n '2,17p' "$0"; exit 0 ;;
     *)            die "unknown argument: $1" ;;
   esac
 done
@@ -179,6 +184,8 @@ emit_env() { # emit_env <role> <node-host> <key-role-or-none>
     printf 'NODE_HOST=%s\n' "$node_host"
     printf '\n# Pin explicitly: compose resolves :latest silently otherwise.\n'
     printf 'F1R3FLY_NODE_IMAGE=\n'
+    printf '\n# Node container memory limit (e.g. 12g); empty leaves it unlimited.\n'
+    printf 'F1R3FLY_NODE_MEM_LIMIT=%s\n' "$NODE_MEM_LIMIT"
     if [ "$role" = boot ]; then
       printf '\n# Must match conf/shard.conf; the flag overrides it.\n'
       printf 'REQUIRED_SIGNATURES=%s\n' "$MAX_SIGS"
