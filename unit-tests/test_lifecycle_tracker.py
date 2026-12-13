@@ -455,5 +455,91 @@ class UnfinalizedDiagnosticsSeparateTheCauses(unittest.TestCase):
         self.assertEqual(tracker.get_unfinalized(), [])
 
 
+class SettledListenerWritesEachDeployOnce(unittest.TestCase):
+    """The run's deploy ledger: one row per deploy, at the sweep it settles."""
+
+    def test_finalized_and_terminal_deploys_are_reported_once_pending_never(self):
+        statuses = {
+            "fin": _Status(DEPLOY_STATE_FINALIZED, HASH_A),
+            "dead": _Status(DEPLOY_STATE_FAILED, HASH_B),
+            "old": _Status(DEPLOY_STATE_EXPIRED),
+            "late": _Status(DEPLOY_STATE_PENDING, HASH_A),
+        }
+        tracker, node, client = _tracker_with(statuses)
+        rows = []
+        tracker.on_settled(rows.append)
+        _run_cycle(tracker, node, client)
+        _run_cycle(tracker, node, client)
+        by_id = {r["deploy_id"]: r for r in rows}
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(
+            {k: r["outcome"] for k, r in by_id.items()},
+            {"fin": "finalized", "dead": "FAILED", "old": "EXPIRED"},
+        )
+        self.assertNotIn("late", by_id)
+
+    def test_a_row_settled_in_its_first_sweep_carries_its_inclusion_block(self):
+        tracker, node, client = _tracker_with({"fin": _Status(DEPLOY_STATE_FINALIZED, HASH_A)})
+        rows = []
+        tracker.on_settled(rows.append)
+        _run_cycle(tracker, node, client)
+        (row,) = rows
+        self.assertEqual(row["block_number"], 7)
+        self.assertIsNotNone(row["included"])
+        self.assertIn("v1", row["node_finalized"])
+        self.assertGreaterEqual(row["settled_at"], row["submit"])
+
+    def test_finalization_is_reported_only_once_every_node_has_it(self):
+        tracker, (node_a, client_a), (node_b, client_b) = _two_node_tracker(
+            {"d0": _Status(DEPLOY_STATE_FINALIZED, HASH_A)},
+            {"d0": _Status(DEPLOY_STATE_PENDING, HASH_A)},
+        )
+        rows = []
+        tracker.on_settled(rows.append)
+        _run_cycle(tracker, node_a, client_a, name="a")
+        _run_cycle(tracker, node_b, client_b, name="b")
+        self.assertEqual(rows, [])
+        client_b.statuses["d0"] = _Status(DEPLOY_STATE_FINALIZED, HASH_A)
+        _run_cycle(tracker, node_b, client_b, name="b")
+        self.assertEqual([r["outcome"] for r in rows], ["finalized"])
+        self.assertEqual(set(rows[0]["node_finalized"]), {"a", "b"})
+
+    def test_a_deploy_cleared_before_its_row_is_built_is_not_reported(self):
+        tracker_ref = {}
+
+        def _clearing_status():
+            tracker_ref["t"].clear()
+            return _Status(DEPLOY_STATE_FINALIZED, HASH_A)
+
+        tracker, node, client = _tracker_with({"d0": _clearing_status})
+        tracker_ref["t"] = tracker
+        rows = []
+        tracker.on_settled(rows.append)
+        _run_cycle(tracker, node, client)
+        self.assertEqual(rows, [])
+
+
+class ProgressCountsAreCumulative(unittest.TestCase):
+    def test_counts_split_finalized_terminal_and_unsettled_by_kind(self):
+        statuses = {
+            "fin": _Status(DEPLOY_STATE_FINALIZED, HASH_A),
+            "dead": _Status(DEPLOY_STATE_FAILED, HASH_B, rejection_count=1),
+            "old": _Status(DEPLOY_STATE_EXPIRED),
+            "late": _Status(DEPLOY_STATE_PENDING, HASH_A),
+        }
+        tracker, node, client = _tracker_with(statuses)
+        _run_cycle(tracker, node, client)
+        counts = tracker.progress_counts()
+        self.assertEqual(counts["tracked"], 4)
+        self.assertEqual(counts["finalized"], 1)
+        self.assertEqual(counts["terminal"], {"FAILED": 1, "EXPIRED": 1})
+        self.assertEqual(counts["unsettled"], 1)
+        self.assertEqual(counts["rejected_once"], 1)
+        self.assertEqual(
+            counts["by_kind"],
+            {"light": {"tracked": 4, "finalized": 1, "terminal": 2, "unsettled": 1}},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

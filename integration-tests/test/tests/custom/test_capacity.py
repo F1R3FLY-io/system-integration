@@ -22,7 +22,10 @@ checks the state its finalized deploys produced. Finality that stops
 advancing while draining is a stall. Each deploy's execution and own result
 are read on the read-only node when it finalizes there, while the node still
 holds its block. Every deploy's record is written beside CAPACITY_OUT, as
-``<out>-deploys.jsonl``.
+``<out>-deploys.jsonl``. While the run goes, CAPACITY_OUT gains a cumulative
+``progress`` row every CAPACITY_PROGRESS_SECONDS (60), and each deploy is
+appended to ``<out>-deploys-ledger.jsonl`` as it settles, so a run stopped
+before its end keeps every outcome it reached.
 
 The shard this test builds is test_load's, with a deploy queue in front of
 each validator. CAPACITY_RESUBMIT=1 makes the senders behave as clients that
@@ -91,6 +94,7 @@ class Settings:
     resubmit: bool
     skip_baseline: bool
     out: str
+    progress_seconds: float
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -111,6 +115,7 @@ class Settings:
             resubmit=os.environ.get("CAPACITY_RESUBMIT", "") == "1",
             skip_baseline=os.environ.get("CAPACITY_SKIP_BASELINE", "") == "1",
             out=os.environ.get("CAPACITY_OUT", f"capacity-{workload}-{int(time.time())}.jsonl"),
+            progress_seconds=float(os.environ.get("CAPACITY_PROGRESS_SECONDS", "60")),
         )
 
 
@@ -162,6 +167,7 @@ def test_capacity_ramp(request, provider, timeouts, remote_inventory, protocol_v
                 protocol_version=protocol_version,
                 on_event=evidence.on_event if evidence is not None else None,
                 setup_only=setup_only,
+                progress_seconds=settings.progress_seconds,
             )
         except Exception:
             if setup_only and evidence is not None and evidence.setup_failed:
