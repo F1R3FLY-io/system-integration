@@ -1,8 +1,11 @@
 #cloud-config
-# Docker, the host firewall and the host-side diagnostics only. Every repository
-# file a node runs - the compose files, conf/shard.conf, the genesis pair,
-# .env.shard - is pushed from one workstation by scripts/shard-push.sh, so the
-# fleet cannot drift the way a per-host git checkout does.
+# Docker, the host firewall, host-side diagnostics and monitoring only. Every
+# repository file a node runs - the compose files, conf/shard.conf, the genesis
+# pair, .env.shard - is pushed from one workstation by scripts/shard-push.sh, so
+# the fleet cannot drift the way a per-host git checkout does.
+#
+# Rendered per role: a "node" host runs cAdvisor for per-container usage; the
+# "driver" runs Prometheus and Grafana, scraping every node from first boot.
 
 package_update: true
 packages:
@@ -36,6 +39,22 @@ write_files:
       [Journal]
       Storage=persistent
       SystemMaxUse=4G
+%{ if role == "driver" ~}
+  - path: /opt/shard-monitoring/compose.yml
+    content: |
+      ${indent(6, monitoring_compose)}
+  - path: /opt/shard-monitoring/prometheus.yml
+    content: |
+      ${indent(6, prometheus_config)}
+  - path: /opt/shard-monitoring/rules.yml
+    content: |
+      ${indent(6, prometheus_rules)}
+%{ for path, content in grafana_provisioning ~}
+  - path: /opt/shard-monitoring/grafana/provisioning/${path}
+    content: |
+      ${indent(6, content)}
+%{ endfor ~}
+%{ endif ~}
 
 runcmd:
   - sed -i 's/^ENABLED=.*/ENABLED="true"/' /etc/default/sysstat
@@ -51,12 +70,25 @@ runcmd:
   - systemctl enable --now docker
   - usermod -aG docker ubuntu
   # The OCI Ubuntu image ships an INPUT policy that admits SSH and little else,
-  # so an open security list alone does not make a node reachable by its peers.
-  - iptables -I INPUT 1 -p tcp -s 10.1.0.0/16 --dport 40400:40405 -j ACCEPT
+  # so an open security list alone does not make a host reachable by its peers.
+%{ if role == "node" ~}
+  - iptables -I INPUT 1 -p tcp -s ${vcn_cidr} --dport 40400:40405 -j ACCEPT
   # Client gRPC and HTTP for callers outside the VCN, such as a load driver or
   # block explorer. Matches the security list's two public rules.
   - iptables -I INPUT 1 -p tcp --dport 40401 -j ACCEPT
   - iptables -I INPUT 1 -p tcp --dport 40403 -j ACCEPT
+  # cAdvisor, scraped by the driver's Prometheus from inside the VCN only.
+  - iptables -I INPUT 1 -p tcp -s ${vcn_cidr} --dport 8080 -j ACCEPT
+  - >-
+    docker run -d --name cadvisor --restart unless-stopped --privileged
+    -p 8080:8080
+    -v /:/rootfs:ro -v /var/run:/var/run:ro -v /sys:/sys:ro
+    -v /var/lib/docker/:/var/lib/docker:ro
+    ghcr.io/google/cadvisor:0.60.6
+    --docker_only=true --housekeeping_interval=15s
+%{ else ~}
+  - docker compose -f /opt/shard-monitoring/compose.yml up -d
+%{ endif ~}
   - netfilter-persistent save
   - install -d -o ubuntu -g ubuntu /home/ubuntu/system-integration
   - touch /var/lib/cloud/instance/f1r3fly-node-ready

@@ -83,8 +83,8 @@ node that already exists. Provisioning across two days is normal, not a fault.
 What it creates: a dedicated compartment `f1r3fly-<run>-exp`, a VCN at
 `10.1.0.0/16` (every pre-existing VCN in the tenancy is `10.0.0.0/16`, so none
 of them can ever peer), one public subnet, and a security list that admits SSH
-from anywhere, `40400-40405` from inside the VCN, and **40401 and 40403 from
-anywhere** for off-VCN clients.
+from anywhere, `40400-40405` and cAdvisor's 8080 from inside the VCN, and
+**40401 and 40403 from anywhere** for off-VCN clients.
 
 Those two are listed as single-port rules rather than one `40401-40403` range,
 because a range would also admit 40402. Peer protocol (40400) and discovery
@@ -97,11 +97,19 @@ anywhere. The firewall step is load-bearing: the OCI Ubuntu image ships an INPUT
 policy that admits little beyond SSH, so an open security list alone does not
 make a node reachable. sysstat samples every minute from first boot
 (`sar -r -B -d -u`), so a host's memory, paging and disk around a stall can be
-read afterwards.
+read afterwards, and the journal is persistent, so kernel OOM kills and watchdog
+failures survive the reset a hung host needs.
+
+Monitoring is part of every run, with nothing to start by hand. Each node host
+runs cAdvisor for per-container memory, CPU and I/O; the driver runs Prometheus
+(30-day retention) and Grafana, which scrape every node's `/metrics`, each
+validator's deploy-queue `/queue/metrics` and every cAdvisor from first boot,
+so the record starts before genesis. The scrape targets are rendered from the
+run's `nodes`, so changing the topology replaces the driver and its history.
 
 To run a shard with no off-VCN client, remove the two `0.0.0.0/0` TCP rules from
 `oci_core_security_list.shard` and the two matching lines from
-`cloud-init-node.yml` before the first apply. Editing cloud-init later puts
+`cloud-init.yml.tftpl` before the first apply. Editing cloud-init later puts
 every instance in the plan; see §7.
 
 ## 2. Genesis material
@@ -200,6 +208,13 @@ fleet differences below it, and exits non-zero if the maximum height did not
 advance between the first and last sample. Two samples are the minimum that
 distinguishes a live chain from a wedged one — a wedged chain also shows every
 node in agreement.
+
+Prometheus and Grafana listen on the driver's loopback only. Reach them through
+an SSH tunnel, then open `http://localhost:9090` and `http://localhost:3000`:
+
+```bash
+ssh -L 9090:localhost:9090 -L 3000:localhost:3000 ubuntu@<driver public ip>
+```
 
 Per node, from `http://localhost:40403/api/status`:
 

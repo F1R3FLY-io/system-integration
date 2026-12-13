@@ -14,6 +14,29 @@ locals {
     shard      = local.shard
     experiment = "true"
   }
+
+  subnet_dns_label = "nodes"
+
+  # Shared with the single-host stack in compose/monitoring.yml.
+  monitoring_dir = "${path.module}/../../monitoring"
+
+  cloud_init = {
+    for role in ["node", "driver"] : role => templatefile("${path.module}/cloud-init.yml.tftpl", {
+      role               = role
+      vcn_cidr           = var.vcn_cidr
+      monitoring_compose = file("${path.module}/monitoring/compose.yml")
+      prometheus_config = templatefile("${path.module}/monitoring/prometheus.yml.tftpl", {
+        shard  = local.shard
+        nodes  = local.nodes
+        domain = "${local.subnet_dns_label}.${local.shard}.oraclevcn.com"
+      })
+      prometheus_rules = file("${local.monitoring_dir}/prometheus-rules.yml")
+      grafana_provisioning = {
+        for f in fileset("${local.monitoring_dir}/grafana/provisioning", "**") :
+        f => file("${local.monitoring_dir}/grafana/provisioning/${f}")
+      }
+    })
+  }
 }
 
 resource "oci_identity_compartment" "shard" {
@@ -92,6 +115,16 @@ resource "oci_core_security_list" "shard" {
     }
   }
 
+  # cAdvisor on each node host, scraped by the driver's Prometheus.
+  ingress_security_rules {
+    source   = var.vcn_cidr
+    protocol = "6"
+    tcp_options {
+      min = 8080
+      max = 8080
+    }
+  }
+
   # Client access for an off-VCN load driver or explorer: deploys and deploy
   # status on 40401, the status and metrics API on 40403. Listed as two
   # single-port rules rather than one 40401-40403 range, which would also admit
@@ -140,7 +173,7 @@ resource "oci_core_subnet" "nodes" {
   vcn_id            = oci_core_vcn.shard.id
   cidr_block        = var.subnet_cidr
   display_name      = "${local.shard}-nodes"
-  dns_label         = "nodes"
+  dns_label         = local.subnet_dns_label
   route_table_id    = oci_core_route_table.shard.id
   security_list_ids = [oci_core_security_list.shard.id]
   freeform_tags     = local.tags
@@ -179,14 +212,15 @@ resource "oci_core_instance" "node" {
 
   metadata = {
     ssh_authorized_keys = file(pathexpand(var.ssh_public_key_path))
-    user_data           = base64encode(file("${path.module}/cloud-init-node.yml"))
+    user_data           = base64gzip(local.cloud_init.node)
   }
 
   freeform_tags = merge(local.tags, { role = each.value.role })
 }
 
-# Runs the load driver and the fleet watch, off the node hosts so neither
-# competes with a node for CPU or memory.
+# Runs the load driver, the fleet watch and Prometheus, off the node hosts so
+# none of them competes with a node for CPU or memory. Its scrape targets are
+# rendered from var.nodes, so changing the topology replaces the driver.
 resource "oci_core_instance" "driver" {
   compartment_id      = oci_identity_compartment.shard.id
   availability_domain = var.availability_domain
@@ -216,7 +250,8 @@ resource "oci_core_instance" "driver" {
 
   metadata = {
     ssh_authorized_keys = file(pathexpand(var.ssh_public_key_path))
-    user_data           = base64encode(file("${path.module}/cloud-init-node.yml"))
+    # Gzipped: the dashboards alone exceed OCI's user-data size limit.
+    user_data = base64gzip(local.cloud_init.driver)
   }
 
   freeform_tags = merge(local.tags, { role = "driver" })
