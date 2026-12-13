@@ -29,9 +29,17 @@ write_files:
       [Timer]
       OnCalendar=
       OnCalendar=*:*:00
+  # Kernel OOM kills and watchdog failures must survive the reset that a hung
+  # host needs; a volatile journal loses them with it.
+  - path: /etc/systemd/journald.conf.d/persistent.conf
+    content: |
+      [Journal]
+      Storage=persistent
+      SystemMaxUse=4G
 
 runcmd:
   - sed -i 's/^ENABLED=.*/ENABLED="true"/' /etc/default/sysstat
+  - systemctl restart systemd-journald
   - systemctl daemon-reload
   - systemctl enable --now sysstat sysstat-collect.timer sysstat-summary.timer
   - install -m 0755 -d /etc/apt/keyrings
