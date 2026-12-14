@@ -85,6 +85,15 @@ def test_validator_failure_recovery(provider, timeouts) -> None:
 
         logging.info("Baseline LFB: #%d", baseline_lfb)
 
+        # Stop V3 only once a block of it has reached the network: the
+        # restart below must continue above a block its peers hold.
+        poll_until(
+            predicate=lambda: blocks_of(shard.readonly, VALIDATOR3_ID) or None,
+            timeout=timeouts.finalization,
+            interval=timeouts.poll_interval,
+            description="a block of V3 reaches the readonly node",
+        )
+
         # ── Kill V3 ──
         logging.info("Stopping V3 to simulate validator failure...")
         v3.stop()
