@@ -895,7 +895,7 @@ def _channel_reader(channel: str):
 
 
 def _balance_reader(vault_addr: str):
-    return lambda node, bh: node.get_vault().get_balance(vault_addr, bh)
+    return lambda node, bh: node.vault.get_balance(vault_addr, bh)
 
 
 def _pick_reader(nodes):
