@@ -1296,7 +1296,21 @@ def _run_lifecycle(shard, v1, v2, v3, ro, v4_pk, v5_pk, v6_pk, bg, timeouts) -> 
         "phase5-post-shrink",
         volatile=frozenset({v4_pk, v5_pk}),
     )
-    sb = v1.last_finalized_block()
+
+    # The ledger and /validators move at the epoch boundary; a block's bonds
+    # field is its floor's committee, which follows once a block above the
+    # boundary is finalized.
+    def _post_shrink_lfb():
+        lfb = v1.last_finalized_block()
+        bonds = {b.validator: parse_amount(b.stake) for b in lfb.blockInfo.bonds}
+        return lfb if bonds == expected_post_shrink else None
+
+    sb = poll_until(
+        _post_shrink_lfb,
+        timeout=timeouts.epoch_transition * 3,
+        interval=timeouts.poll_interval,
+        description="phase5: v1's LFB committee is the post-shrink committee",
+    )
     sb_bonds = {b.validator: parse_amount(b.stake) for b in sb.blockInfo.bonds}
     assert_bonds_map_consistent_across_nodes(
         shard.all_nodes, sb.blockInfo.blockHash, sb_bonds, timeout=timeouts.finalization * 3

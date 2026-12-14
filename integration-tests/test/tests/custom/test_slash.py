@@ -94,6 +94,10 @@ _EPOCH_LENGTH = {"--epoch-length": "10"}
 
 _REISSUES_SEEN: List[str] = []
 
+# The node's refusal while its validator waits for peers to commit to its
+# recovery.
+_RECOVERING = "a restore dropped this key's latest blocks"
+
 Evidence = Tuple[bytes, ...]
 
 
@@ -182,9 +186,29 @@ def _fetch(client: NodeClient, block_hash: str, node: Node) -> BlockMessage:
 
 def _attacker_block(client: NodeClient, node: Node, identity, nodes: Sequence[Node], timeouts):
     """A block the attacker ``identity`` proposes with a fresh deploy, finalized
-    on every node in ``nodes``: its latest block until it proposes again."""
+    on every node in ``nodes``: its latest block until it proposes again.
+
+    An attacker whose node joined after the chain moved past genesis restored
+    a later block with an empty signing record, so it recovers first: it is
+    held until its peers commit, and that block is its recovery."""
+    from f1r3fly.client import F1r3flyClientException
+
     node.deploy_string(_HELLO, identity.private_key())
-    block_hash = node.propose()
+
+    def _proposed():
+        try:
+            return node.propose()
+        except F1r3flyClientException as exc:
+            if _RECOVERING in str(exc):
+                return None
+            raise
+
+    block_hash = poll_until(
+        _proposed,
+        timeout=timeouts.finalization * 5,
+        interval=timeouts.poll_interval,
+        description=f"{identity.name} proposes once its peers commit to its recovery",
+    )
     for peer in nodes:
         wait_for_block_visible(peer, block_hash, timeouts.finalization)
     assert_block_finalized_on_all_nodes(nodes, block_hash, timeout=timeouts.finalization * 5)

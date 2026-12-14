@@ -1124,17 +1124,18 @@ def await_balance_converges_on_all_nodes(nodes, vault_addr: str, expected, timeo
 
 def assert_fresh_observer_syncs(shard, reference, committee_size: int, timeouts, *, label: str):
     """Attach a fresh observer to ``shard`` and require it to restore from
-    its peers to within ``_OBSERVER_DRIFT`` blocks of ``reference``'s LFB, to
-    finalize a block ``reference`` also finalized, with the same committee
-    of ``committee_size`` validators on both, and to keep up afterwards.
-    Returns the observer.
+    its peers, to finalize at or above the height ``reference`` had finalized
+    when it attached, with the same committee of ``committee_size``
+    validators on both, and to keep within ``_OBSERVER_DRIFT`` blocks of
+    ``reference`` afterwards. Returns the observer.
 
     The observer and ``reference`` finalize independently once the observer
     runs, and a readonly node ingests by gossip only, so it trails by a few
-    blocks: the check uses the observer's own LFB, not a block pinned at
-    attach time."""
+    blocks: the check uses the observer's own LFB, which reaches the height
+    the caller's committee holds at, not a block pinned at attach time."""
     from .polling import poll_until, wait_for_block_visible
 
+    attached_at = reference.last_finalized_block().blockInfo.blockNumber
     observer = shard.attach_observer()
 
     def _within_drift():
@@ -1143,10 +1144,10 @@ def assert_fresh_observer_syncs(shard, reference, committee_size: int, timeouts,
         return abs(theirs - ours) <= _OBSERVER_DRIFT
 
     poll_until(
-        _within_drift,
+        lambda: observer.last_finalized_block().blockInfo.blockNumber >= attached_at,
         timeout=timeouts.finalization * 4,
         interval=3.0,
-        description=f"{label}: observer LFB within {_OBSERVER_DRIFT} blocks of {reference.name}",
+        description=f"{label}: observer finalizes #{attached_at}, {reference.name}'s LFB at attach",
     )
     observer_lfb = observer.last_finalized_block().blockInfo
     committee = {b.validator: parse_amount(b.stake) for b in observer_lfb.bonds}
