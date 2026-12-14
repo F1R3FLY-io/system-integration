@@ -18,6 +18,7 @@ from ...infra.assertions import assert_all_nodes_agree_on_block
 from ...infra.config import ShardConfig
 from ...infra.keys import VALIDATOR1_ID, VALIDATOR2_ID, VALIDATOR3_ID, VALIDATOR4_ID
 from ...infra.node import MAX_PHLO_LIMIT
+from ...infra.p2p_client import p2p_protocol_client, require_p2p_reply_path
 from ...infra.polling import (
     lfb_number,
     poll_until,
@@ -26,8 +27,8 @@ from ...infra.polling import (
     wait_for_deploy_included,
     wait_for_lfb_at_least,
     wait_for_lfb_converged,
-    wait_for_node_quiet,
 )
+from ...infra.restore import assert_sequence_resumed, blocks_of
 from ...infra.shard import Shard
 
 pytestmark = pytest.mark.xdist_group("custom")
@@ -45,8 +46,10 @@ def test_validator_failure_recovery(provider, timeouts) -> None:
     With FTT=0.1 and 3 equal-stake validators:
     - All 3 alive: FT = (300*2 - 300) / 300 = 1.0 > 0.1 → finalizes
     - V3 dead, V1+V2: FT = (200*2 - 300) / 300 = 0.33 > 0.1 → still finalizes
-    - After V3 restart: all 3 converge, FT returns to 1.0
+    - After V3 restart: all 3 converge, FT returns to 1.0, and V3 continues
+      its sequence from its signing record
     """
+    require_p2p_reply_path(provider)
     config = ShardConfig(
         bonds=[
             (VALIDATOR1_ID, 100),
@@ -82,9 +85,18 @@ def test_validator_failure_recovery(provider, timeouts) -> None:
 
         logging.info("Baseline LFB: #%d", baseline_lfb)
 
+        # Stop V3 only once a block of it has reached the network: the
+        # restart below must continue above a block its peers hold.
+        poll_until(
+            predicate=lambda: blocks_of(shard.readonly, VALIDATOR3_ID) or None,
+            timeout=timeouts.finalization,
+            interval=timeouts.poll_interval,
+            description="a block of V3 reaches the readonly node",
+        )
+
         # ── Kill V3 ──
-        logging.info("Pausing V3 to simulate validator failure...")
-        v3.pause()
+        logging.info("Stopping V3 to simulate validator failure...")
+        v3.stop()
 
         # Deploy on V1 and V2 to generate blocks
         v1.deploy_string('@"post-kill-v1"!(10)', VALIDATOR1_ID.private_key())
@@ -108,9 +120,10 @@ def test_validator_failure_recovery(provider, timeouts) -> None:
         logging.info("V1 LFB FT: %.2f (need >= 0.1)", ft)
         assert ft >= 0.1, f"V1 LFB FT={ft} should be >= 0.1 with 2/3 validators"
 
-        # ── Restart V3 ──
-        logging.info("Unpausing V3...")
-        v3.unpause()
+        # ── Restart V3 with its data and signing record ──
+        before = blocks_of(shard.readonly, VALIDATOR3_ID)
+        logging.info("Starting V3 again...")
+        v3.start(timeouts.node_startup)
 
         # Deploy on all to stimulate convergence
         v1.deploy_string('@"post-restart-v1"!(100)', VALIDATOR1_ID.private_key())
@@ -143,13 +156,20 @@ def test_validator_failure_recovery(provider, timeouts) -> None:
         )
         logging.info("Final LFBs after V3 restart: %s", final_lfbs)
 
+        # A restart keeps the signing record, so V3 continues its sequence
+        # without a recovery.
+        with p2p_protocol_client(shard.boot.p2p_reply_host, float(timeouts.command)) as client:
+            assert_sequence_resumed(
+                client,
+                shard.readonly,
+                VALIDATOR3_ID,
+                before,
+                recovered=False,
+                timeout=timeouts.finalization,
+            )
+
         logging.info("Validator failure recovery test passed (FTT=0.1)")
     finally:
-        # Ensure V3 is unpaused before destroy
-        try:
-            v3.unpause()
-        except Exception:
-            pass
         shard.destroy()
 
 
@@ -160,13 +180,15 @@ def test_validator_failure_recovery(provider, timeouts) -> None:
 
 @pytest.mark.allow_forbidden_patterns("RecordingInvalidBlock")
 def test_validator_failure_halts_finalization(provider, timeouts) -> None:
-    """Kill V3, verify finalization STOPS. Restart V3, verify it resumes.
+    """Kill V3, verify finalization STOPS. Restore V3 from its peers without
+    its data or signing record, verify it recovers and finalization resumes.
 
     With FTT=0.67 and 3 equal-stake validators:
     - All 3 alive: FT = (300*2 - 300) / 300 = 1.0 > 0.67 → finalizes
     - V3 dead, V1+V2: FT = (200*2 - 300) / 300 = 0.33, NOT > 0.67 → halts
-    - After V3 restart: FT returns to 1.0 → finalization resumes
+    - After V3 recovers: FT returns to 1.0 → finalization resumes
     """
+    require_p2p_reply_path(provider)
     config = ShardConfig(
         bonds=[
             (VALIDATOR1_ID, 100),
@@ -204,19 +226,11 @@ def test_validator_failure_halts_finalization(provider, timeouts) -> None:
         logging.info("Pre-kill LFB: #%d (FTT=0.67, all 3 validators finalizing)", lfb_number(v1))
 
         # ── Kill V3 ──
-        logging.info("Pausing V3 to simulate validator failure...")
-        v3.pause()
-
-        # SIGSTOP delivery is not instantaneous under load — V3's
-        # block-creation thread can keep producing blocks for many
-        # seconds after pause() returns (observed >10s in CI). Block
-        # here until V3's API stops responding so any deploys we submit
-        # next land in blocks that V3 cannot have voted on.
-        wait_for_node_quiet(v3, timeout=timeouts.finalization)
-        logging.info("V3 confirmed quiet (no longer responding to /api/status)")
+        logging.info("Stopping V3 to simulate validator failure...")
+        v3.stop()
 
         # Verify the property directly: blocks PROPOSED AFTER V3 is
-        # quiet cannot be finalized under FTT=0.67 with only V1+V2
+        # stopped cannot be finalized under FTT=0.67 with only V1+V2
         # voting (FT = (200*2 - 300) / 300 = 0.33, NOT > 0.67).
         # Tracking SPECIFIC post-pause block hashes — rather than
         # asserting "LFB does not advance" — isolates the actual
@@ -284,9 +298,15 @@ def test_validator_failure_halts_finalization(provider, timeouts) -> None:
             post_kill_lfb,
         )
 
-        # ── Restart V3 ──
-        logging.info("Unpausing V3...")
-        v3.unpause()
+        # ── Restore V3 from its peers, without its data or signing record ──
+        # It cannot know which of its blocks it signed last, so it recovers
+        # first: V1 and V2 commit to the latest block of it they hold, and its
+        # first block continues above that. Finality needs V3's vote, so it
+        # resumes only through the recovery.
+        before = blocks_of(shard.readonly, VALIDATOR3_ID)
+        logging.info("Restoring V3 without its data or signing record...")
+        v3.wipe(keep_signing_record=False)
+        v3.start(timeouts.node_startup)
 
         # Deploy on all to stimulate convergence
         v1.deploy_string('@"post-resume-v1"!(100)', VALIDATOR1_ID.private_key())
@@ -294,19 +314,25 @@ def test_validator_failure_halts_finalization(provider, timeouts) -> None:
         v3.deploy_string('@"post-resume-v3"!(300)', VALIDATOR3_ID.private_key())
 
         # Finalization should resume
-        logging.info("Verifying finalization resumes after V3 restart...")
+        logging.info("Verifying finalization resumes after V3 recovers...")
         for node in all_nodes:
             wait_for_lfb_at_least(node, post_kill_lfb + 3, timeouts.finalization * 3)
 
         final_lfbs = {n.name: lfb_number(n) for n in all_nodes}
-        logging.info("Final LFBs after V3 restart: %s", final_lfbs)
+        logging.info("Final LFBs after V3 restore: %s", final_lfbs)
+
+        with p2p_protocol_client(shard.boot.p2p_reply_host, float(timeouts.command)) as client:
+            assert_sequence_resumed(
+                client,
+                shard.readonly,
+                VALIDATOR3_ID,
+                before,
+                recovered=True,
+                timeout=timeouts.finalization,
+            )
 
         logging.info("Validator failure halts finalization test passed (FTT=0.67)")
     finally:
-        try:
-            v3.unpause()
-        except Exception:
-            pass
         shard.destroy()
 
 
@@ -532,10 +558,9 @@ def test_epoch_transition_under_heartbeat(provider, timeouts) -> None:
 
         # Bond the joiner via PoS contract (deploy on V1). The dominant
         # stake is load-bearing: after activation V4 holds ~99.998% of
-        # total weight, so finalization past the boundary is impossible
-        # unless the bond applied, activation fired, AND the fresh
-        # joiner's heartbeat participates — the LFB target below proves
-        # the whole chain, not just non-stall.
+        # total weight, so finality past V4's first block proves the bond
+        # applied, activation fired, AND the fresh joiner's heartbeat
+        # participates.
         joiner_bond = 10_000_000
         logging.info("Bonding joiner via PoS contract...")
         bond_deploy_id = v1.deploy_rho_file(
@@ -613,18 +638,31 @@ def test_epoch_transition_under_heartbeat(provider, timeouts) -> None:
             )
             logging.info("Joiner active with stake %d", active_bonds[VALIDATOR4_ID.public_hex])
 
-            # With V4 holding ~99.998% of stake, the LFB target above is
-            # unreachable unless V4 voted — so a produced block must exist.
-            latest_blocks = v1.get_blocks(20)
-            joiner_blocks = [
-                b.blockNumber for b in latest_blocks if b.sender == VALIDATOR4_ID.public_hex
-            ]
-            assert joiner_blocks, (
-                f"Joiner produced no blocks in the latest {len(latest_blocks)} despite "
-                f"finalization past the activation boundary — activation without "
-                f"participation should be impossible at this stake weight"
+            # A block finalizes under the committee of its floor, so the LFB
+            # target can be reached before V4's stake counts, and a validator
+            # new to the chain recovers before it signs its first block. Wait
+            # for V4's first block and for V1 to finalize it: with ~99.998% of
+            # the stake, finality past it needs V4's votes.
+            def _joiner_blocks():
+                blocks = [b for b in v1.get_blocks(20) if b.sender == VALIDATOR4_ID.public_hex]
+                return blocks or None
+
+            joiner_blocks = poll_until(
+                predicate=_joiner_blocks,
+                timeout=timeouts.finalization * 3,
+                interval=3.0,
+                description="a block of the activated joiner",
             )
-            logging.info("Joiner activated and produced blocks: %s", joiner_blocks)
+            first = min(joiner_blocks, key=lambda b: b.blockNumber)
+            poll_until(
+                predicate=lambda: v1.is_finalized(first.blockHash) or None,
+                timeout=timeouts.finalization * 3,
+                interval=3.0,
+                description=f"V1 finalizing the joiner's block #{first.blockNumber}",
+            )
+            logging.info(
+                "Joiner activated and produced blocks: %s", [b.blockNumber for b in joiner_blocks]
+            )
 
             logging.info("Epoch transition under heartbeat test passed")
     finally:

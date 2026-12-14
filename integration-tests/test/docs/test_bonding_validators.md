@@ -90,7 +90,8 @@ assertion between the phases confirms V4 is in the on-chain bonds map.
 
 **Phase C** — Attaches a fresh readonly observer via
 `Shard.attach_observer()` and requires it to LFS-sync against the 5-bonded
-shard:
+shard (`assert_fresh_observer_syncs` in `infra/assertions.py`, which
+`test_validator_lifecycle` also runs after its committee changes):
 - The observer's LFB must come within 10 blocks of V1's (poll-based;
   observer and V1 finalize independently once the observer is Running, and
   drift a few blocks apart at steady state).
