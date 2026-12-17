@@ -56,9 +56,10 @@ Each test builds its own `ShardConfig` and calls `provider.create_shard(...)`. U
 | 1 | [test_synchrony_constraint](test_synchrony_constraint.md) | Per-validator synchrony constraint threshold enforcement |
 | 1 | [test_transient_peer_liveness](test_transient_peer_liveness.md) | Transient failures retain peers, successful heartbeats reset the streak, and removed peers are rediscovered |
 | 1 | [test_trim_state](test_trim_state.md) | Joiner syncs from Last Finalized State instead of replaying genesis |
+| 1 | [test_validator_liveness](test_validator_liveness.md) | Leaky-bucket ejection on one live shard at mixed stakes, read from each node's validator liveness report and checked against the PoS contract on an observer: a validator is ejected while another joins and a third leaves; its full rejoin reinstates it while a fourth goes silent; that one's short rejoin is refused and it is slashed when its grace ends; vault balances reconcile exactly. Marked `xdist_group("liveness")` |
 | 6 | [test_websocket](test_websocket.md) | `/ws/events` block, genesis, transfer, lifecycle events + startup replay |
 
-**Total: 48 tests across 20 files.**
+**Total: 49 tests across 21 files.**
 
 ---
 
@@ -95,7 +96,7 @@ Run only with `--protocol-version 7` (`test/protocol-7-suite.txt`); deselected i
 | Directory | Files | Tests |
 |---|---|---|
 | `tests/shared/` | 14 | 69 |
-| `tests/custom/` | 20 | 48 |
+| `tests/custom/` | 21 | 49 |
 | `tests/standalone/` | 5 | 14 |
 | `tests/protocol7/` | 1 | 1 |
-| **Total** | **40** | **132** |
+| **Total** | **41** | **133** |
