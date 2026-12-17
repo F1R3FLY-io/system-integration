@@ -27,7 +27,7 @@ v1 and v2 are attackers: they propose only when the test tells them to (`--heart
 | bonds field halves the sender's stake, in a real block v1 proposes while its peers are paused (v1 then stays paused) | v1 | `InvalidBondsCache` |
 | slash citing two of v1's blocks at different sequence numbers | v2 | `UnauthorizedSlashDeploy` |
 | block repeats its predecessor's deploy | v1 | `InvalidRepeatDeploy` |
-| parents skip the fork-choice winner | v2 | `InvalidRejectedDeploy` when the merge facts the block records no longer match its parents, otherwise `InvalidTransaction` when its replay on those parents fails; which check notices first depends on the chain's shape |
+| parents that do not derive its committed floor and state: v2's next block with its main parent replaced by that parent's own main parent | v2 | `InvalidFloor`: the node checks the floor a block commits against the one its parents and justifications derive before it replays the block, and the floor's frontier comes from the main parent |
 
 The node checks a block's bonds only after it replays the block (block summary, then checkpoint, then bonds cache). A block whose state hashes the test copied therefore fails replay first, as `InvalidTransaction`. So the bonds offence starts from a real block, and the test changes only its bonds field. v1 stays paused after it proposes, so its real block reaches no node; the other offence in that shard is judged without v1. The decision is recorded in f1r3node-rust `docs/casper/design/decision-ledger/09-slashing-authorization.md` (D-09).
 
