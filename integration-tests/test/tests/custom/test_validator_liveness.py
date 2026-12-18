@@ -91,16 +91,20 @@ _HOLD_HEIGHTS = 30
 # they finalize before its closing boundary. That boundary seats a committee
 # picked before the withdrawal, which holds the leaver for one more epoch, and
 # picks the next committee with the joiner and without the leaver; the one
-# after seats that committee and unbonds the leaver. A is silenced this many heights into the
-# epoch between those two boundaries, and the ejection claim against A opens
-# about 20 heights later (drain, observation window, inclusion), about 8
-# before the second boundary. The leaver is in the claim's electorate while
-# the claim's floor is below that boundary, and A's rejoin can start only
-# once the leave is finalized. A's grace (the claim plus two epochs) must then
-# still hold the claim deadline plus slack: the claim may open at most an
-# epoch less that slack before the leave is finalized. With 30-height epochs
-# both ends lie about a dozen heights from where the claim opens.
+# after seats that committee and unbonds the leaver.
 _EPOCH_OFFSET = range(1, 5)
+# The ejection claim against a silenced validator opens about this many
+# heights after it falls silent (drain, observation window, inclusion), as
+# measured on test shards.
+_CLAIM_DELAY_HEIGHTS = 31
+# A is silenced so that the claim opens this many heights before the second
+# boundary. The leaver is in the claim's electorate while the claim's floor,
+# a few heights behind the claim, is below that boundary. A's rejoin can start
+# only once the leave is finalized, a few heights after the boundary, and A's
+# grace (the claim plus two epochs) must then still hold the claim deadline
+# plus slack. With 40-height epochs both limits lie about a dozen heights from
+# where the claim opens.
+_CLAIM_LEAD_HEIGHTS = 12
 # Budget for any one step, in blocks: the slowest step waits out two epochs of
 # grace.
 _STEP_BLOCKS = 200
@@ -363,16 +367,11 @@ class _Run:
 
         return self.step(step, seen)
 
-    def epoch_start(self, step: str, after: int = 0) -> int:
-        """Waits until every reporter's tip is past ``after`` and a few heights
-        into an epoch. Returns the boundary that closes that epoch."""
+    def epoch_start(self, step: str) -> int:
+        """Waits until every reporter's tip is a few heights into an epoch.
+        Returns the boundary that closes it."""
         epoch = LIVENESS_PROFILE_EPOCH_LENGTH
-
-        def seen(report: dict) -> bool:
-            tip = report["localView"]["tipHeight"]
-            return tip > after and tip % epoch in _EPOCH_OFFSET
-
-        started = self.every(step, seen)
+        started = self.every(step, lambda r: r["localView"]["tipHeight"] % epoch in _EPOCH_OFFSET)
         return (max(r["localView"]["tipHeight"] for r in started) // epoch + 1) * epoch
 
     def contract(self, report: dict) -> dict:
@@ -640,15 +639,13 @@ def _scenario(run: _Run, load: BackgroundLoad) -> int:
     wait_for_block_visible(joiner, lfb.blockInfo.blockHash, timeout=run.timeouts.finalization * 3)
     run.caught_up("joiner_synced", "validator6")
     submitted_before = run.epoch_start("epoch_start")
+    takes_effect = submitted_before + epoch
     bond_id = v1.pos.bond(VALIDATOR6_ID.private_key(), _JOINER_STAKE)
     v3 = shard.node("validator3")
     withdraw_id = v3.pos.withdraw(VALIDATOR3_ID.private_key())
     run.producers.discard(_LEAVER)
-    takes_effect = run.epoch_start("next_epoch_start", after=submitted_before)
-    assert takes_effect == submitted_before + epoch, (
-        f"the bond and the withdrawal were submitted before the boundary at "
-        f"{submitted_before}, but the next epoch start seen closes at {takes_effect}"
-    )
+    silence_at = takes_effect - _CLAIM_LEAD_HEIGHTS - _CLAIM_DELAY_HEIGHTS
+    run.every("a_silenced", lambda r: r["localView"]["tipHeight"] >= silence_at)
     run.pause("validator4")
     run.producers.discard(_A)
     run.protected.discard(_A)

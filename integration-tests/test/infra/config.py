@@ -174,10 +174,12 @@ SHORT_EPOCH_CLI_OPTIONS: Dict[str, str] = {
 # scaled with them: a validator resumed after a stall needs about 10 s to
 # reconnect and acknowledge new blocks, about 11 blocks on a test shard, and
 # the window must cover that recovery with margin. An ejection claim must
-# resolve within an epoch, and grace lasts two. The deploy lifespan is
+# resolve within an epoch, and grace lasts two; the epoch is long enough that
+# a validator ejected just before another's leave takes effect still has the
+# time a rejoin needs once the leave is finalized. The deploy lifespan is
 # shortened with the rest of the profile, still above max-parent-depth, and
 # the quarantine is the shortest the node accepts for this epoch and lifespan.
-LIVENESS_PROFILE_EPOCH_LENGTH = 30
+LIVENESS_PROFILE_EPOCH_LENGTH = 40
 LIVENESS_PROFILE_DEPLOY_LIFESPAN = 50
 LIVENESS_PROFILE_CLI_OPTIONS: Dict[str, str] = {
     "--epoch-length": str(LIVENESS_PROFILE_EPOCH_LENGTH),
