@@ -43,7 +43,7 @@ Each test builds its own `ShardConfig` and calls `provider.create_shard(...)`. U
 | 1 | [test_concurrent_bridge_locks](test_concurrent_bridge_locks.md) | Concurrent bridge locks preserve exact nonce, history, accounting, and vault state after finalization |
 | 1 | [test_finality_stall_recovery](test_finality_stall_recovery.md) | Finality stalls under quorum loss without runaway empty blocks and recovers after quorum restoration |
 | 11 | [test_user_contract_concurrency](test_user_contract_concurrency.md) | Multi-parent merge on user-contract state (no PoS): commuting writes (independent channels, distinct keys, nested/set unions, high fan-out), single-cell conflicts across all value types, guarded RMW, IntegerAdd composition + overdraft cost-priority — under always-on background load |
-| 1 | [test_validator_lifecycle](test_validator_lifecycle.md) | Full PoS validator lifecycle (3 joiners): concurrent bond, rewards, concurrent bond+unbond, epoch-move shrink+grow, quarantine payout, re-bond, commit-reveal randomness, posVaultTransfer + auth-token guards, Mode-A out-of-phlo — bg-on throughout, cross-node FS-identity (slashing + active-validator cap out of scope) |
+| 1 | [test_validator_lifecycle](test_validator_lifecycle.md) | Full PoS validator lifecycle (3 joiners): concurrent bond, rewards, concurrent bond+unbond, epoch-move shrink+grow, quarantine payout, re-bond, commit-reveal randomness, posVaultTransfer + auth-token guards, Mode-A out-of-phlo — bg-on throughout, cross-node FS-identity (slashing + active-validator cap out of scope). Marked `xdist_group("lifecycle")`, so it runs on its own worker beside the slashing suite |
 | 1 | [test_active_validator_cap](test_active_validator_cap.md) | PoS active-validator cap: `pickActiveValidators` take(N) — 5 bonded but only 3 active under `--number-of-active-validators=3`; capped genesis in its own shard |
 | 1 | [test_load](test_load.md) | Mixed load through deploy queues at and above the sustained rate: shard health, every accepted deploy an outcome, state check |
 | 1 | test_capacity | Opt-in (`CAPACITY_WORKLOAD`) capacity ramp through deploy queues until the shard stalls; same engine as test_load (settings in the test's docstring) |
@@ -56,9 +56,10 @@ Each test builds its own `ShardConfig` and calls `provider.create_shard(...)`. U
 | 1 | [test_synchrony_constraint](test_synchrony_constraint.md) | Per-validator synchrony constraint threshold enforcement |
 | 1 | [test_transient_peer_liveness](test_transient_peer_liveness.md) | Transient failures retain peers, successful heartbeats reset the streak, and removed peers are rediscovered |
 | 1 | [test_trim_state](test_trim_state.md) | Joiner syncs from Last Finalized State instead of replaying genesis |
+| 1 | [test_validator_liveness](test_validator_liveness.md) | Leaky-bucket ejection on one live shard at mixed stakes, read from each node's validator liveness report and checked against the PoS contract on an observer: a validator is ejected while another joins and a third leaves; its full rejoin reinstates it while a fourth goes silent; that one's short rejoin is refused and it is slashed when its grace ends; vault balances reconcile exactly. Marked `xdist_group("liveness")` |
 | 6 | [test_websocket](test_websocket.md) | `/ws/events` block, genesis, transfer, lifecycle events + startup replay |
 
-**Total: 48 tests across 20 files.**
+**Total: 49 tests across 21 files.**
 
 ---
 
@@ -95,7 +96,7 @@ Run only with `--protocol-version 7` (`test/protocol-7-suite.txt`); deselected i
 | Directory | Files | Tests |
 |---|---|---|
 | `tests/shared/` | 14 | 69 |
-| `tests/custom/` | 20 | 48 |
+| `tests/custom/` | 21 | 49 |
 | `tests/standalone/` | 5 | 14 |
 | `tests/protocol7/` | 1 | 1 |
-| **Total** | **40** | **132** |
+| **Total** | **41** | **133** |
