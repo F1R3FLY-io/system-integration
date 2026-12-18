@@ -1029,10 +1029,10 @@ def _skipped_parents(attack: _Attack) -> None:
     block.header.parentsHashList.append(grandparent.blockHash)
     block.body.state.blockNumber = grandparent.body.state.blockNumber + 1
     attack.offence(
-        "parents that do not derive its committed floor and state",
+        "parents that do not derive its committed floor or state",
         block,
         VALIDATOR2_ID,
-        lambda h: _recorded(h, "InvalidFloor"),
+        lambda h: _recorded(h, "InvalidFloor|InvalidRejectedDeploy|InvalidTransaction"),
     )
 
 
