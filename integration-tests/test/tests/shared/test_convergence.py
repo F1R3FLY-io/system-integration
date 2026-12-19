@@ -8,8 +8,8 @@ Tests that the network recovers after DAG tip divergence caused by:
 2. FT convergence -- cached fault tolerance for finalized blocks
    reaches FTT on every node and only grows as later finalization
    rounds update cached values (exact 1.0 is not guaranteed).
-3. Slow deploy -- a phlo-exhausting deploy (#224) blocks one validator
-   while others produce heartbeat blocks, causing divergence (#437).
+3. Slow deploy -- withhold a phlo-exhausting deploy block (#224)
+   until another validator produces a competing block (#437).
    Runs last so its trailing phlo-exhaustion replay lines cannot land
    in another test's log-scan window.
 
@@ -19,10 +19,11 @@ reaching downstream shared-shard tests.
 """
 
 import logging
-import threading
 import time
+from contextlib import ExitStack
 
 import pytest
+from f1r3fly.deploy import find_deploy_in_block
 
 from ...infra.assertions import assert_deploy_errored
 from ...infra.config import ShardConfig
@@ -31,8 +32,10 @@ from ...infra.node import MAX_PHLO_LIMIT
 from ...infra.polling import (
     lfb_number,
     poll_until,
+    wait_for_block_visible_on_all_nodes,
     wait_for_deploy_included,
     wait_for_lfb_converged,
+    wait_for_log_match,
 )
 from ...infra.shard import Shard
 
@@ -43,9 +46,6 @@ pytestmark = [
 
 VALIDATOR_KEYS = [VALIDATOR1_ID, VALIDATOR2_ID, VALIDATOR3_ID]
 
-# Phlo-exhausting loop contract. Runs until phlo runs out, blocking the
-# proposing validator long enough for other validators to create independent
-# blocks via heartbeat, causing DAG tip divergence.
 SLOW_LOOP_CONTRACT = """
 new stdout(`rho:io:stdout`) in {
   new loop in {
@@ -304,101 +304,83 @@ def test_ft_convergence(convergence_shard, node_conf, timeouts) -> None:
     )
 
 
+def _fork_with_slow_deploy(shard, timeout):
+    """Keep V1 and its peers from serving each other block bodies until both tips exist."""
+    v1, v2, v3 = shard.validators
+    with ExitStack() as resume_v1:
+        with ExitStack() as resume_peers:
+            for peer in shard.all_nodes:
+                if peer is not v1:
+                    peer.pause()
+                    resume_peers.callback(peer.unpause)
+
+            deploy_id = v1.deploy_string(
+                SLOW_LOOP_CONTRACT,
+                VALIDATOR1_ID.private_key(),
+                phlo_limit=MAX_PHLO_LIMIT,
+                phlo_price=1,
+            )
+            slow = wait_for_deploy_included(v1, deploy_id, timeout=timeout * 10)
+            assert slow.sender == VALIDATOR1_ID.public_hex
+            block = v1.get_block(slow.blockHash)
+            assert_deploy_errored(block, deploy_id)
+            deploy = find_deploy_in_block(block, deploy_id)
+            assert deploy.cost == deploy.phloLimit == MAX_PHLO_LIMIT
+            # Other interpreter errors can also consume the entire limit. Rust
+            # logs the cause with the first and last ten bytes of the signature.
+            wait_for_log_match(
+                v1,
+                rf"Deploy \({deploy_id[:20]}\.\.\.{deploy_id[-20:]}\) errors: Computation ran out of phlogistons",
+                timeout=timeout,
+            )
+
+            # V1 announces the hash asynchronously. Stop it before any peer
+            # can process the announcement and fetch the block body.
+            v1.pause()
+            resume_v1.callback(v1.unpause)
+
+        # The marker can only land *after* valid_after_block_no. V3's deploy
+        # is immediately eligible even if the peers are behind V1.
+        marker = v2.deploy_string(
+            '@"slow-peer-v2"!(1)',
+            VALIDATOR2_ID.private_key(),
+            valid_after_block_no=slow.blockNumber - 1,
+        )
+        v3.deploy_string('@"slow-peer-v3"!(1)', VALIDATOR3_ID.private_key())
+        competing = wait_for_deploy_included(v2, marker, timeout=timeout)
+        assert competing.sender == VALIDATOR2_ID.public_hex
+        assert competing.blockNumber >= slow.blockNumber
+        held = {
+            b.blockHash for b in v2.get_blocks_by_heights(slow.blockNumber, competing.blockNumber)
+        }
+        assert competing.blockHash in held
+        assert slow.blockHash not in held, "V2 already had V1's slow deploy block"
+        logging.info(
+            "Independent blocks: V1 #%d (%s), V2 #%d (%s)",
+            slow.blockNumber,
+            slow.blockHash[:16],
+            competing.blockNumber,
+            competing.blockHash[:16],
+        )
+        return slow, competing
+
+
 @pytest.mark.allow_forbidden_patterns("ComputationOutOfPhlogistons")
 def test_network_converges_after_slow_deploy(convergence_shard, node_conf, timeouts) -> None:
-    """Deploy a phlo-exhausting loop and verify the shard converges.
-
-    The loop contract blocks V1 until it runs out of phlo. During this time,
-    V2 and V3 create independent heartbeat blocks, causing DAG tip
-    divergence. After the deploy completes (errored), the network must
-    converge and LFB must advance. The test also asserts that divergence
-    happened, so a stall too short to cause it fails the test instead of
-    passing without it.
-
-    Reproduces:
-    - #224: phlo-exhausting deploy stalls the proposing validator
-    - #437: resulting DAG tip divergence causes permanent LFB stall
-    """
-    validators = convergence_shard.validators
+    """Recover from DAG divergence (#437) with a phlo-exhausting deploy (#224)."""
     all_nodes = convergence_shard.all_nodes
-
-    baseline_lfb = lfb_number(validators[0])
-    if baseline_lfb == 0:
-        logging.info("Waiting for initial LFB advancement...")
-        poll_until(
-            predicate=lambda: lfb_number(validators[0]) if lfb_number(validators[0]) > 0 else None,
-            timeout=timeouts.finalization,
-            interval=5.0,
-            description="initial LFB > 0",
-        )
-        baseline_lfb = lfb_number(validators[0])
-
-    logging.info("Baseline LFB: #%d", baseline_lfb)
-
-    # Deploy on V2 and V3 to create active state alongside the slow deploy
-    validators[1].deploy_string(
-        '@"pre-slow-v2"!(1)',
-        VALIDATOR2_ID.private_key(),
-    )
-    validators[2].deploy_string(
-        '@"pre-slow-v3"!(1)',
-        VALIDATOR3_ID.private_key(),
+    wait_for_lfb_converged(
+        all_nodes,
+        timeout=timeouts.finalization,
+        min_height=max(lfb_number(node) for node in all_nodes) + 1,
+        max_spread=2,
+        description="finality advancing on all nodes before the slow deploy",
     )
 
-    # Watch V2 while V1 runs the slow deploy. The first sample is taken before
-    # the deploy is submitted, so blocks that already exist are not evidence.
-    sampler = _FirstSeenSampler(validators[1])
-    sampler.sample()
-    sampler.start()
-    try:
-        # Submit the slow deploy on V1
-        deploy_id = validators[0].deploy_string(
-            SLOW_LOOP_CONTRACT,
-            VALIDATOR1_ID.private_key(),
-            phlo_limit=MAX_PHLO_LIMIT,
-            phlo_price=1,
-        )
-        logging.info("Deployed loop contract on V1, deploy_id=%s", deploy_id[:24])
-
-        # Wait for the deploy to be included. The phlo-exhausting loop takes
-        # much longer to execute than normal deploy inclusion.
-        info = wait_for_deploy_included(
-            validators[0], deploy_id, timeout=timeouts.finalization * 10
-        )
-        poll_until(
-            predicate=lambda: info.blockHash in sampler.first_seen,
-            timeout=timeouts.finalization,
-            interval=0.5,
-            description="V2's sampler sees the slow deploy block",
-        )
-    finally:
-        sampler.stop()
-    deploy_block = info.blockNumber
-
-    # Divergence evidence, measured during the stall: blocks from V2 or V3 at or
-    # above the deploy block's height that V2 held in an earlier sample than the
-    # deploy block. They were built while V1 was still running the deploy.
-    # Normal propagation takes milliseconds, so a one-second sample rarely sees
-    # such a block without a stall.
-    built_during_stall = _seen_before(sampler.first_seen, info.blockHash)
-    stall_samples = sampler.first_seen[info.blockHash][0]
-    assert built_during_stall, (
-        f"V2 saw no block at or above #{deploy_block} before the slow deploy block "
-        f"({stall_samples} samples, {sampler.errors} sample errors); the stall did not "
-        "cause DAG tip divergence, so this test did not exercise recovery from it"
-    )
-    logging.info(
-        "Divergence during the stall: %d block(s) at or above #%d before the deploy "
-        "block reached V2 (stall spanned %d samples)",
-        len(built_during_stall),
-        deploy_block,
-        stall_samples,
-    )
-
-    # Verify the slow deploy is errored (phlo exhausted)
-    block_info = validators[0].get_block(info.blockHash)
-    assert_deploy_errored(block_info, deploy_id)
-    logging.info("Slow deploy errored as expected (phlo exhausted) in block #%d", deploy_block)
+    slow, competing = _fork_with_slow_deploy(convergence_shard, timeouts.finalization)
+    for tip in (slow, competing):
+        wait_for_block_visible_on_all_nodes(all_nodes, tip.blockHash, timeout=timeouts.finalization)
+    deploy_block = slow.blockNumber
 
     # LFB must advance past the deploy block on ALL nodes
     target_lfb = deploy_block + 3
@@ -435,60 +417,6 @@ def test_network_converges_after_slow_deploy(convergence_shard, node_conf, timeo
         spread,
         node_conf.ftt,
     )
-
-
-class _FirstSeenSampler:
-    """Records the sample in which ``node`` first reports each recent block.
-
-    ``first_seen`` maps a block hash to ``(sample index, block number, sender)``.
-    A background thread takes a sample every ``interval`` seconds; ``sample()``
-    also takes one at once, for a baseline before the thread starts.
-    """
-
-    def __init__(self, node, interval: float = 1.0, depth: int = 10):
-        self._node = node
-        self._interval = interval
-        self._depth = depth
-        self.first_seen: dict = {}
-        self.samples = 0
-        self.errors = 0
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="first-seen-sampler", daemon=True)
-
-    def sample(self) -> None:
-        try:
-            blocks = self._node.get_blocks(self._depth)
-        except Exception:  # a failed sample is counted, not fatal
-            self.errors += 1
-            return
-        index = self.samples
-        self.samples += 1
-        for b in blocks:
-            self.first_seen.setdefault(b.blockHash, (index, b.blockNumber, b.sender))
-
-    def start(self) -> None:
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop.set()
-        if self._thread.is_alive():
-            self._thread.join(timeout=self._interval * 5)
-
-    def _run(self) -> None:
-        while not self._stop.wait(self._interval):
-            self.sample()
-
-
-def _seen_before(first_seen: dict, block_hash: str) -> list:
-    """Blocks seen after the baseline sample and before ``block_hash``.
-
-    Only blocks from other senders at or above ``block_hash``'s height count.
-    Blocks in sample 0 existed before the deploy was submitted, so they do not.
-    """
-    index, height, sender = first_seen[block_hash]
-    return [
-        h for h, (i, n, s) in first_seen.items() if 0 < i < index and n >= height and s != sender
-    ]
 
 
 def _lfb_past_genesis(node):

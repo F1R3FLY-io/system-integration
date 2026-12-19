@@ -30,21 +30,13 @@ The 30-second pause forces V2 and V3 to create several independent blocks each. 
 
 ### test_network_converges_after_slow_deploy
 
-Deploys a phlo-exhausting loop contract (`loop!(100000)`) on V1 with a 20M phlo limit. This blocks V1's proposer for ~25 seconds while the contract executes and phlo is exhausted. Meanwhile, V2 and V3 produce independent heartbeat blocks, causing DAG tip divergence.
+Combines phlo exhaustion (#224) with recovery from DAG divergence (#437). The proposer announces a hash and peers fetch the body separately. Pausing nodes controls when that fetch can complete, independent of interpreter speed.
 
-1. Wait for initial LFB > 0 if needed
-2. Deploy on V2 and V3 to create active state alongside the slow deploy
-3. Deploy slow loop contract on V1
-4. Wait for deploy inclusion (up to `finalization * 10` since execution is slow)
-5. Verify the slow deploy is errored via `assert_deploy_errored` (phlo exhausted)
-6. Wait for LFB to advance 3+ blocks past the deploy block on **all nodes** (validators + readonly)
-7. Assert LFB spread across all nodes is ≤ 2 blocks
-
-This reproduces two known issues:
-- **#224**: phlo-exhausting deploys stall the proposing validator
-- **#437**: resulting DAG tip divergence causes permanent LFB stall
-
-**Note:** This test is deselected during normal runs (`--deselect`) because the slow deploy can trigger the #437 shard stall bug which is not yet fixed.
+1. Wait for finality to advance on all five nodes, then pause every node except V1.
+2. Run `loop!(100000)` on V1 with `MAX_PHLO_LIMIT`. Verify the errored deploy spent the full limit and V1 logged phlo exhaustion for its signature.
+3. Pause V1 before resuming its peers. Submit fresh deploys to V2 and V3. Set V2's `validAfterBlockNumber` one below the slow block's height so its marker can only land at that height or higher.
+4. Verify V2 holds the marker block and lacks V1's slow block. Resume V1 and wait for both hashes on every node, including bootstrap and readonly.
+5. Require all LFBs to reach at least three blocks past the slow block with a simultaneous spread of at most two. Verify every node's LFB reaches FT ≥ FTT.
 
 ### test_ft_convergence
 
@@ -62,7 +54,7 @@ With all validators active and heartbeat producing blocks, the clique oracle eve
 
 ## Setup
 
-- **Topology**: Session-scoped `shared_shard` (3 validators + readonly)
+- **Topology**: Module-scoped `convergence_shard` (bootstrap, 3 validators, readonly)
 - **FTT**: From `conf/rust.conf`
 - **Heartbeat**: Enabled (triggers independent block production during disruption)
 
@@ -80,7 +72,8 @@ With all validators active and heartbeat producing blocks, the clique oracle eve
 
 - Pause test: LFB advances by 3+ on all nodes (including readonly) after unpause
 - Pause test: post-recovery FT >= FTT on all nodes
-- Slow deploy test: `assert_deploy_errored` on the phlo-exhausted deploy
+- Slow deploy test: errored deploy, full phlo cost and matching exhaustion log
+- Slow deploy test: independent blocks on V1 and V2, then both blocks visible everywhere
 - Slow deploy test: LFB advances 3+ past deploy block on all nodes
 - Slow deploy test: post-recovery FT >= FTT on all nodes
 - Slow deploy test: `max_lfb - min_lfb <= 2` across all nodes
@@ -90,10 +83,10 @@ With all validators active and heartbeat producing blocks, the clique oracle eve
 
 ## Infrastructure used
 
-- Session-scoped `shared_shard` fixture (3 validators + readonly)
+- Module-scoped `convergence_shard` fixture
 - `node_conf` fixture for FTT value (parsed from config via pyhocon)
 - `check_node_logs_after_test` autouse fixture for fatal-log detection — scans all `rnode.test.*` containers after each test against `FATAL_PATTERNS` (panics, `InvalidBondsCache`, `RootRepository` divergence, structural self-validation failures, `FATAL`); see [ARCHITECTURE.md § 7](ARCHITECTURE.md#7-log-scanning)
-- `Node.pause()` / `Node.unpause()` for container pause simulation
+- `Node.pause()` / `Node.unpause()` for Docker and subprocess nodes
 - `Node.deploy_string()` on all validators for active state
 - `Node.get_block()`, `Node.last_finalized_block()` for FT queries
 - `assert_deploy_errored()` from `infra/assertions.py`
