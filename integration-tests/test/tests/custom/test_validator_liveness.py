@@ -698,6 +698,8 @@ def _scenario(run: _Run, load: BackgroundLoad) -> int:
     )
     bond, quarantine_end = left_state["withdrawers"][_LEAVER]
     rewards = left_state["rewards"].get(_LEAVER, 0)
+    leaver_vault = _vault(VALIDATOR3_ID)
+    leaver_before = run.balance(leaver_vault, left[0])
 
     # ── A's paid rejoin passes, with the leaver gone and B silent ───────
     # A's rejoin electorate is the one that ejected A, so it holds the
@@ -799,9 +801,6 @@ def _scenario(run: _Run, load: BackgroundLoad) -> int:
     run.producers.add(_JOINER)
 
     # ── The leaver is paid exactly its due when its quarantine ends ─────
-    leaver_vault = _vault(VALIDATOR3_ID)
-    leaver_before = run.balance(leaver_vault, left[0])
-
     def leaver_paid(report: dict) -> bool:
         state = report["finalizedState"]
         paid = _LEAVER not in _stakes(state["withdrawers"])
