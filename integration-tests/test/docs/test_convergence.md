@@ -55,6 +55,7 @@ With all validators active and heartbeat producing blocks, the clique oracle eve
 ## Setup
 
 - **Topology**: Module-scoped `convergence_shard` (bootstrap, 3 validators, readonly)
+- **Logging**: The fixture starts the shard with `RUST_LOG=info` so the interpreter emits the phlo exhaustion warning. It restores the caller's setting immediately after startup, even if setup fails.
 - **FTT**: From `conf/rust.conf`
 - **Heartbeat**: Enabled (triggers independent block production during disruption)
 

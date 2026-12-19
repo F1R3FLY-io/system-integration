@@ -1,6 +1,7 @@
 """Exercise the slow-deploy partition without a clock or a live shard."""
 
 import importlib
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,49 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration-tests"))
 convergence = importlib.import_module("test.tests.shared.test_convergence")
+
+
+@pytest.mark.parametrize("rust_log", [None, "error", "off", "info,casper=error", ""])
+def test_convergence_shard_enables_warnings_and_restores_logging(monkeypatch, rust_log):
+    if rust_log is None:
+        monkeypatch.delenv("RUST_LOG", raising=False)
+    else:
+        monkeypatch.setenv("RUST_LOG", rust_log)
+    created = Mock()
+    inherited = []
+
+    def create(*args):
+        inherited.append(os.environ.get("RUST_LOG"))
+        return created
+
+    monkeypatch.setattr(convergence.Shard, "create", create)
+    fixture = convergence.convergence_shard.__wrapped__(Mock(), Mock())
+    try:
+        assert next(fixture) is created
+        assert inherited == ["info"]
+        assert os.environ.get("RUST_LOG") == rust_log
+    finally:
+        fixture.close()
+    created.destroy.assert_called_once_with()
+    assert os.environ.get("RUST_LOG") == rust_log
+
+
+@pytest.mark.parametrize("rust_log", [None, "error", "off", "info,casper=error", ""])
+def test_convergence_shard_setup_failure_restores_logging(monkeypatch, rust_log):
+    if rust_log is None:
+        monkeypatch.delenv("RUST_LOG", raising=False)
+    else:
+        monkeypatch.setenv("RUST_LOG", rust_log)
+
+    def create(*args):
+        assert os.environ.get("RUST_LOG") == "info"
+        raise RuntimeError("Shard setup failed")
+
+    monkeypatch.setattr(convergence.Shard, "create", create)
+    fixture = convergence.convergence_shard.__wrapped__(Mock(), Mock())
+    with pytest.raises(RuntimeError, match="Shard setup failed"):
+        next(fixture)
+    assert os.environ.get("RUST_LOG") == rust_log
 
 
 @pytest.fixture

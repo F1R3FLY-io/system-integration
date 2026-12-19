@@ -73,7 +73,12 @@ def convergence_shard(provider, timeouts):
         heartbeat=True,
         include_readonly=True,
     )
-    shard = Shard.create(provider, config, timeouts)
+    # Both providers inherit RUST_LOG, overriding the node's logging.filter.
+    # This shard needs the interpreter warning to prove deploy-specific phlo
+    # exhaustion. Pin its startup environment, not the caller's later tests.
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("RUST_LOG", "info")
+        shard = Shard.create(provider, config, timeouts)
     try:
         yield shard
     finally:
