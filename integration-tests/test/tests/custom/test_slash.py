@@ -969,11 +969,23 @@ def _skipped_parents(attack: _Attack) -> None:
     block.header.ClearField("parentsHashList")
     block.header.parentsHashList.append(grandparent.blockHash)
     block.body.state.blockNumber = grandparent.body.state.blockNumber + 1
+    justified = _fetch(
+        attack.client,
+        next(
+            j for j in block.justifications if j.validator == grandparent.sender
+        ).latestBlockHash.hex(),
+        attack.ro,
+    )
+    verdict = (
+        "InvalidParents"
+        if justified.seqNum > grandparent.seqNum
+        else "InvalidRejectedDeploy|InvalidTransaction"
+    )
     attack.offence(
         "parents skipping the fork-choice winner",
         block,
         VALIDATOR2_ID,
-        lambda h: _recorded(h, "InvalidRejectedDeploy|InvalidTransaction"),
+        lambda h: _recorded(h, verdict),
     )
 
 
