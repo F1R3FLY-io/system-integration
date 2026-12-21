@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import re
 import time
-from typing import Callable, Dict, Optional, Pattern, TypeVar, Union
+from typing import Callable, Dict, Optional, Pattern, Tuple, TypeVar, Union
 
 from f1r3fly.polling import (
     DeployError,
@@ -267,12 +267,17 @@ def wait_for_lfb_at_least(
     observed LFB number on success. Causal: exits the moment the
     condition fires, not after a fixed wait.
     """
+
+    def reached() -> Optional[Tuple[int]]:
+        number = node.last_finalized_block().blockInfo.blockNumber
+        return (number,) if number >= height else None
+
     return poll_until(
-        predicate=lambda: lfb_number(node) if lfb_number(node) >= height else None,
+        predicate=reached,
         timeout=timeout,
         interval=interval,
         description=f"{node.name} LFB >= #{height}",
-    )
+    )[0]
 
 
 def wait_for_lfb_converged(
