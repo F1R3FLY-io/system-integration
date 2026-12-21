@@ -64,6 +64,26 @@ def test_two_live_shards_get_their_own_data_directories_and_names(tmp_path, monk
     assert [_role(h) for h in first] == [_role(h) for h in second]
 
 
+def test_each_shard_node_keeps_its_signing_record_beside_its_own_data(tmp_path, monkeypatch):
+    provider = _provider(tmp_path, monkeypatch)
+    first = provider.create_shard(ShardConfig(bonds=_BONDS), wait_running=False)
+    second = provider.create_shard(ShardConfig(bonds=_BONDS), wait_running=False)
+
+    records = {}
+    for h in [*first, *second]:
+        record = Path(h._spawn_env["SIGNING_RECORD_PATH"])
+        assert record == subprocess_mod.signing_record_path(h.data_dir)
+        records[h.name] = record
+    assert len(set(records.values())) == len(records)
+
+    validator = next(h for h in first if _role(h) == "validator1")
+    record = records[validator.name]
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text("signed")
+    validator.wipe(keep_signing_record=False)
+    assert not record.exists()
+
+
 def test_destroying_one_live_shard_archives_it_and_leaves_the_other(tmp_path, monkeypatch):
     provider = _provider(tmp_path, monkeypatch)
     first = provider.create_shard(ShardConfig(bonds=_BONDS), wait_running=False)

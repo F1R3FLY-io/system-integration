@@ -599,6 +599,7 @@ class SubprocessProvider:
         cpus: Optional[AbstractSet[int]] = None,
         client_ports: Optional[PortMapping] = None,
         shard: Optional[int] = None,
+        signing_record_of: Optional[SubprocessNodeHandle] = None,
     ) -> SubprocessNodeHandle:
         """Spawn a node process. ``cli_args`` is the list of arguments AFTER
         ``run`` (i.e. flags like ``--data-dir``, ``--bootstrap``, etc.).
@@ -608,10 +609,14 @@ class SubprocessProvider:
         ``client_ports``, if set, is the block whose gRPC external and HTTP
         ports the node listens on instead of those in ``ports``: a deploy
         queue serves those of ``ports``. ``shard``, if set, places the node's
-        data and log under that shard's directory and names the node after it."""
+        data and log under that shard's directory and names the node after it.
+        ``signing_record_of``, if set, is the node whose signing record this
+        one starts from a copy of."""
         root = self._session_root if shard is None else self._shard_root(shard)
         data_dir = root / role_key
         data_dir.mkdir(parents=True, exist_ok=not first_use_enabled())
+        if signing_record_of is not None:
+            self._copy_signing_record(signing_record_of, data_dir)
         log_path = root / f"{role_key}.log"
         listen = client_ports or ports
 
@@ -652,7 +657,7 @@ class SubprocessProvider:
         # + defaults.conf) drives log levels. A RUST_LOG set by the caller still passes
         # through via os.environ.copy() above and takes precedence.
         env.setdefault("OPENAI_ENABLED", "false")
-        env.update(self._signing_record_env(role_key))
+        env.update(self._signing_record_env(data_dir))
         if extra_env:
             env.update(extra_env)
 
@@ -679,24 +684,23 @@ class SubprocessProvider:
             identity=identity,
         )
 
-    def _signing_record_env(self, subdir: str) -> dict:
-        """SIGNING_RECORD_PATH for the node whose data directory is ``subdir``:
-        beside the data directory, so removing the data leaves the record.
-        conf/rust.conf and conf/standalone-dev.conf read it; a node without a
-        validator key never opens it."""
-        return {"SIGNING_RECORD_PATH": str(self._signing_record_path(subdir))}
+    @staticmethod
+    def _signing_record_env(data_dir: Path) -> dict:
+        """SIGNING_RECORD_PATH for the node whose data directory is
+        ``data_dir``: beside the data directory, so removing the data leaves
+        the record. conf/rust.conf and conf/standalone-dev.conf read it; a
+        node without a validator key never opens it."""
+        return {"SIGNING_RECORD_PATH": str(signing_record_path(data_dir))}
 
-    def _signing_record_path(self, subdir: str) -> Path:
-        return signing_record_path(self._session_root / subdir)
-
-    def _copy_signing_record(self, source: SubprocessNodeHandle, subdir: str) -> None:
-        """Start the node whose data directory is ``subdir`` from a copy of
+    @staticmethod
+    def _copy_signing_record(source: SubprocessNodeHandle, data_dir: Path) -> None:
+        """Start the node whose data directory is ``data_dir`` from a copy of
         ``source``'s signing record. ``source`` must sign nothing while the
         copy is made."""
-        record = self._signing_record_path(source.data_dir.name)
+        record = signing_record_path(source.data_dir)
         if not record.is_file():
             raise FileNotFoundError(f"{source.name} has no signing record at {record}")
-        target = self._signing_record_path(subdir)
+        target = signing_record_path(data_dir)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(record, target)
 
@@ -1316,7 +1320,7 @@ class SubprocessProvider:
         # + defaults.conf) drives log levels. A RUST_LOG set by the caller still passes
         # through via os.environ.copy() above and takes precedence.
         env.setdefault("OPENAI_ENABLED", "false")
-        env.update(self._signing_record_env(subdir))
+        env.update(self._signing_record_env(data_dir))
 
         log_fh = open(log_path, log_mode)
         proc = subprocess.Popen(
@@ -1404,8 +1408,6 @@ class SubprocessProvider:
                 f"--validator-private-key={identity.private_hex}",
             ]
         cli.extend(self._build_extra_cli(node_config))
-        if signing_record_of is not None:
-            self._copy_signing_record(signing_record_of, role_key)
 
         handle = self._spawn(
             role_key=role_key,
@@ -1415,6 +1417,7 @@ class SubprocessProvider:
             cert_subdir=None,  # joiners/observers auto-generate
             identity=identity,
             extra_env=genesis_pin_env(bootstrap_handle),
+            signing_record_of=signing_record_of,
         )
 
         self._active_handles.append(handle)
