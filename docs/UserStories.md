@@ -1,7 +1,7 @@
 ---
 doc_type: user_stories
 version: "1.0"
-last_updated: "[DATE]"
+last_updated: "2026-12-21"
 ---
 
 # User Stories
@@ -42,6 +42,17 @@ This document captures user stories that drive feature development. User stories
 ## Planned Stories
 
 Stories below are candidates for future epochs. Move to "Completed Stories" when implemented.
+
+#### US-002: Verify a Protocol 7 test shard
+
+> As a test operator, I need evidence of protocol and genesis compatibility before I connect validators to a replacement shard.
+
+**Status** — Planned
+
+[FLOW-002](User-Flows.md) and the [inbox request](ToDos.md) track the checks.
+
+- [ ] The results identify the tested candidate and the expected genesis for each validator.
+- [ ] Peer validation and the Protocol 1 control have reproducible results.
 
 #### US-001: Migrate to Rust-Only f1r3node
 
