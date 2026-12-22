@@ -267,6 +267,34 @@ def _copy(block: BlockMessage) -> BlockMessage:
     return forged
 
 
+def _silence_above(
+    client: NodeClient,
+    paused: _Paused,
+    node: Node,
+    identity,
+    ro: Node,
+    running,
+    timeouts,
+    height: int,
+):
+    """Silence ``identity``'s node as ``_silence`` does, once its latest block's
+    previous block is at ``height`` or above, and return both blocks. A node
+    drops a block it did not ask for below the block it started from, and a
+    validator that missed the genesis ceremony starts from a later block; it
+    never finalizes below that block, so its finalized height bounds it. A
+    validator's later block can stand lower than its earlier one, so the
+    previous block is checked, and the node resumed and silenced again until
+    it is high enough."""
+    min_seq = 2
+    while True:
+        latest = _silence(client, paused, node, identity, ro, running, timeouts, min_seq=min_seq)
+        earlier = _fetch(client, _own_justification(latest).latestBlockHash.hex(), ro)
+        if earlier.body.state.blockNumber >= height:
+            return latest, earlier
+        paused.resume(node)
+        min_seq = latest.seqNum + 1
+
+
 def _own_justification(block: BlockMessage) -> Justification:
     return next(j for j in block.justifications if j.validator == block.sender)
 
@@ -1156,8 +1184,16 @@ def test_equivocation_is_slashed_network_wide(provider, timeouts) -> None:
         paused = _Paused()
         try:
             running = [v2, v3, v4, ro, shard.boot]
-            latest = _silence(client, paused, v1, VALIDATOR1_ID, ro, running, timeouts, min_seq=2)
-            earlier = _fetch(client, _own_justification(latest).latestBlockHash.hex(), ro)
+            latest, earlier = _silence_above(
+                client,
+                paused,
+                v1,
+                VALIDATOR1_ID,
+                ro,
+                running,
+                timeouts,
+                v2.last_finalized_block().blockInfo.blockNumber,
+            )
             assert earlier.sender == latest.sender and earlier.seqNum == latest.seqNum - 1
             sibling1 = _copy(earlier)
             sibling1.extraBytes = sibling1.extraBytes + b"\x00"
