@@ -192,7 +192,7 @@ from the node's `defaults.conf`:
 | `casper.deploy-lifespan` | 300 | node default | Heights a signed deploy stays includable after its `validAfterBlockNumber` |
 | `protocol-client.network-timeout` | 3 seconds | node default | At or below `check-interval`, so one unreachable peer costs a proposal round at most one timeout |
 | `casper.genesis-block-data.epoch-length` | 50 | `conf/rust.conf` | Bonds, withdrawals and payouts apply only at an epoch boundary |
-| `casper.genesis-block-data.quarantine-length` | 10 | `conf/rust.conf` | Delay before an unbonded validator's stake is paid out |
+| `casper.genesis-block-data.quarantine-length` | 475 | `conf/rust.conf` | Delay before an unbonded validator's stake is paid out. The node refuses less than two epochs plus the retention window (`max-parent-depth + max(deploy-lifespan, epoch-length)`) plus an epoch, so 475 at these values and the node's default `deploy-lifespan` of 300. Suites with a short epoch take theirs from `SHORT_EPOCH_CLI_OPTIONS` (epoch 4, quarantine 337, from `minimum_quarantine` in `infra/config.py`) |
 
 ### Changing `check-interval` can stop the node from starting
 
