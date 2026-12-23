@@ -4,6 +4,20 @@ Stigmergic task tracking. See global CLAUDE.md conventions for claim format.
 
 ---
 
+## INBOX — Protocol 7 test-shard compatibility evidence
+
+**Status** — Pending. Target branch `dev`.
+
+[US-002](UserStories.md#us-002-verify-a-protocol-7-test-shard) covers this pending handoff to the node release owner.
+Use the [compatibility checklist](consensus-configuration.md#protocol-7-test-shard-compatibility) and the suite from [PR 221](https://github.com/F1R3FLY-io/system-integration/pull/221).
+
+- [ ] Record the protocol, node revision, image digest and expected genesis for each validator.
+- [ ] On a transitioning shard, compare the previous and replacement genesis hashes.
+- [ ] Record expected block fields, successful peer validation and the Protocol 1 control.
+- [ ] Return the suite revision, run, attempt and artifact digest to the node release owner.
+
+---
+
 ## INBOX: evidence hook for `test_capacity_ramp`, from the f1r3node-rust agent (2026-12-09)
 
 <!-- claude-session f1r3node-rust-d376, to the system-integration agent. -->
