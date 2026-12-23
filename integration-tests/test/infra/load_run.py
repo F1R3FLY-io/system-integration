@@ -528,6 +528,115 @@ def _converge(nodes: Sequence, timeout: float) -> Tuple[Optional[dict], Optional
     return lfbs, None
 
 
+class JsonlAppender:
+    """Appends one JSON line per row from any thread, flushed as written, so
+    a run torn down mid-step keeps every row it produced."""
+
+    def __init__(self, path: str):
+        self._file = open(path, "a", buffering=1)
+        self._lock = threading.Lock()
+
+    def write(self, row: dict) -> None:
+        line = json.dumps(row) + "\n"
+        with self._lock:
+            # A sweep thread the tracker's shutdown timed out on can still
+            # settle a deploy; the end-of-run deploys file carries it.
+            if self._file.closed:
+                return
+            self._file.write(line)
+            self._file.flush()
+
+    def close(self) -> None:
+        with self._lock:
+            self._file.close()
+
+
+class ProgressReporter:
+    """Writes a cumulative ``progress`` row every ``interval`` seconds while a
+    run submits and drains: submissions, refusals and errors so far, the
+    tracker's settlement counts, refused deploys a resubmitter took over, and
+    the shard's health since the previous row. A long step otherwise records
+    nothing until it ends."""
+
+    def __init__(
+        self,
+        write: Callable[[dict], None],
+        tracker: LifecycleTracker,
+        sampler: "HealthSampler",
+        interval: float,
+        resubmitter: Optional[Resubmitter] = None,
+    ):
+        self._write = write
+        self._tracker = tracker
+        self._sampler = sampler
+        self._interval = interval
+        self._resubmitter = resubmitter
+        self._lock = threading.Lock()
+        self._done = {"submitted": 0, "refused": 0, "submit_errors": 0}
+        self._phase: Optional[str] = None
+        self._submitter: Optional[OpenLoopSubmitter] = None
+        self._started = time.time()
+        self._last = self._started
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=30)
+        self._write(self.row(time.time()))
+
+    def begin_step(self, phase: str, submitter: OpenLoopSubmitter) -> None:
+        with self._lock:
+            self._phase = phase
+            self._submitter = submitter
+
+    def end_step(self) -> None:
+        with self._lock:
+            stats = self._submitter.stats if self._submitter is not None else None
+            if stats is not None:
+                self._done["submitted"] += stats.submitted
+                self._done["refused"] += stats.refused
+                self._done["submit_errors"] += len(stats.errors)
+            self._phase = "drain"
+            self._submitter = None
+
+    def row(self, now: float) -> dict:
+        with self._lock:
+            totals = dict(self._done)
+            stats = self._submitter.stats if self._submitter is not None else None
+            phase = self._phase
+            since = self._last
+            self._last = now
+        if stats is not None:
+            totals["submitted"] += stats.submitted
+            totals["refused"] += stats.refused
+            totals["submit_errors"] += len(stats.errors)
+        return {
+            "stage": "progress",
+            "at": now,
+            "elapsed": round(now - self._started, 1),
+            "phase": phase,
+            **totals,
+            "resubmitted": (
+                {p: dict(c) for p, c in self._resubmitter.outcomes.items()}
+                if self._resubmitter is not None
+                else {}
+            ),
+            **self._tracker.progress_counts(),
+            "health": self._sampler.window(since, now),
+        }
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            try:
+                self._write(self.row(time.time()))
+            except Exception as exc:
+                logging.warning("progress row not written: %s", exc)
+
+
 def _write(path: Optional[str], row: dict) -> None:
     if path is None:
         return
@@ -550,6 +659,7 @@ def run_load(
     protocol_version: int = 1,
     on_event: Optional[Callable[..., None]] = None,
     setup_only: bool = False,
+    progress_seconds: float = 60.0,
 ) -> Optional[LoadRun]:
     """Run ``steps`` of ``workload`` against ``shard``, signed by ``senders``.
 
@@ -558,7 +668,11 @@ def run_load(
     deploy a queue refused is resubmitted after its retry-after when its
     cause permits it. ``stop_on_failure`` ends the run at the first failed step. Rows,
     the summary and every deploy's record are appended to ``out`` (JSON
-    lines, deploys beside it as ``<out>-deploys.jsonl``) when given. Unless
+    lines, deploys beside it as ``<out>-deploys.jsonl``) when given. While
+    the run submits and drains, ``out`` also gains a cumulative ``progress``
+    row every ``progress_seconds``, and each deploy is appended to
+    ``<out>-deploys-ledger.jsonl`` as it settles, so a run that never reaches
+    its end still leaves its outcomes. Unless
     ``wait_for_baseline`` is off, the run starts once every node has
     finalized a block and all are within 5 heights of each other.
     ``protocol_version`` is the shard's Casper protocol, which decides where
@@ -629,6 +743,13 @@ def run_load(
             readers.submit(_read_outcome, readonly, workload, record, block_hash, protocol_version)
         ),
     )
+    ledger = (
+        JsonlAppender(out.removesuffix(".jsonl") + "-deploys-ledger.jsonl")
+        if out is not None
+        else None
+    )
+    if ledger is not None:
+        tracker.on_settled(ledger.write)
     tracker.start_lfb_monitor()
     sampler = HealthSampler(shard.all_nodes, validators[0], validators)
     sampler.start()
@@ -639,6 +760,10 @@ def run_load(
         if resubmit
         else None
     )
+    progress = ProgressReporter(
+        lambda row: _write(out, row), tracker, sampler, progress_seconds, resubmitter
+    )
+    progress.start()
     index = 1_000_000
     rows: List[dict] = []
     # Every status poll and outcome read logs its whole gRPC response at DEBUG;
@@ -657,6 +782,7 @@ def run_load(
     try:
         for step in steps:
             submitter = OpenLoopSubmitter(OpenLoopSubmitter.workers_for(step.rate))
+            progress.begin_step(step.phase, submitter)
             tracker.cycle_stats()
             emit("step_start", step.phase)
             start = time.time()
@@ -672,6 +798,7 @@ def run_load(
                 on_refused=resubmitter.refused if resubmitter else None,
             )
             end = time.time()
+            progress.end_step()
             emit("step_end", step.phase)
             index += int(step.rate * step.hold)
             health = sampler.window(start, end)
@@ -754,8 +881,11 @@ def run_load(
     finally:
         if resubmitter is not None:
             resubmitter.close()
+        progress.stop()
         sampler.stop()
         tracker.shutdown()
+        if ledger is not None:
+            ledger.close()
         readers.shutdown(wait=True)
         client_log.setLevel(client_level)
 

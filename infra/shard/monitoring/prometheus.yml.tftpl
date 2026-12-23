@@ -1,0 +1,43 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    shard: ${shard}
+
+rule_files:
+  - /etc/prometheus/rules.yml
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+# Targets are the run's node hostnames, fully qualified in the VCN's DNS so
+# resolution from inside a container does not depend on a search domain. Job
+# names match monitoring/prometheus.yml so the shared dashboards and rules apply.
+scrape_configs:
+  - job_name: f1r3node
+    metrics_path: /metrics
+    static_configs:
+%{ for name, node in nodes ~}
+      - targets: ["${name}.${domain}:40403"]
+        labels: { instance: ${name}, role: ${node.role} }
+%{ endfor ~}
+
+  - job_name: deploy-queue
+    metrics_path: /queue/metrics
+    static_configs:
+%{ for name, node in nodes ~}
+%{ if node.role == "validator" ~}
+      - targets: ["${name}.${domain}:40403"]
+        labels: { instance: ${name}, role: ${node.role} }
+%{ endif ~}
+%{ endfor ~}
+
+  - job_name: cadvisor
+    static_configs:
+%{ for name, node in nodes ~}
+      - targets: ["${name}.${domain}:8080"]
+        labels: { instance: ${name}, role: ${node.role} }
+%{ endfor ~}

@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import shutil
+import tempfile
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from pathlib import Path
@@ -66,6 +67,14 @@ def genesis_hash(node) -> str:
     raise ValueError("the node returned no block at height 0")
 
 
+def _filesystem_now() -> float:
+    """The current time as the filesystem stamps files. The kernel stamps them
+    from a coarser clock than ``time.time()``, so a file written just after a
+    ``time.time()`` reading can carry an earlier modification time."""
+    with tempfile.TemporaryFile() as probe:
+        return os.fstat(probe.fileno()).st_mtime
+
+
 def _finalized_height(node) -> Optional[int]:
     try:
         return node.get_current_block_number()
@@ -89,7 +98,7 @@ class CapacityEvidence:
         self.settle_seconds = settle_seconds
         self.setup_failed = False
         self._sleep = sleep
-        self._started = time.time()
+        self._started = _filesystem_now()
         self._nodes: Sequence = ()
         self._lfb_start: Dict[str, Optional[int]] = {}
         self._scrapes = ThreadPoolExecutor(max_workers=8, thread_name_prefix="evidence-metrics")

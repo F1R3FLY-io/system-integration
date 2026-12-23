@@ -802,6 +802,9 @@ class LifecycleTracker:
         # deploy -> highest merge-rejection count any node's status reported.
         self._rejections: Dict[str, int] = {}
         self._finalized_listeners: Dict[str, Callable[[DeployRecord, str], None]] = {}
+        self._settled_listener: Optional[Callable[[dict], None]] = None
+        # Deploys whose settlement has been reported to the settled listener.
+        self._settled_reported: set = set()
         self._sweep_threads: List[threading.Thread] = []
         self._stop_event = threading.Event()
 
@@ -809,6 +812,13 @@ class LifecycleTracker:
         """Call ``listener(record, block_hash)`` when node ``name`` first reports
         a deploy Finalized. It runs on that node's sweep thread."""
         self._finalized_listeners[name] = listener
+
+    def on_settled(self, listener: Callable[[dict], None]) -> None:
+        """Call ``listener(row)`` once per deploy when it settles: finalized on
+        every tracked node, or terminal. ``row`` is the deploy's
+        ``deploy_rows`` entry plus ``settled_at`` and ``outcome``. It runs on
+        the sweep thread that observed the settlement."""
+        self._settled_listener = listener
 
     def start_lfb_monitor(self):
         """Start one background status-sweep thread per tracked node."""
@@ -952,6 +962,19 @@ class LifecycleTracker:
             except Exception as exc:
                 return deploy_id, None, exc
 
+        settled: List[tuple] = []
+        try:
+            return self._probe_and_enrich(
+                pool, node, pending, _probe, name, finalized_state, terminal_states, settled
+            )
+        finally:
+            self._report_settled(settled)
+
+    def _probe_and_enrich(
+        self, pool, node, pending, _probe, name, finalized_state, terminal_states, settled
+    ):
+        """The body of one sweep cycle; settlements it observes are appended
+        to ``settled``."""
         errors = 0
         succeeded = []
         for deploy_id, status, exc in pool.map(_probe, pending):
@@ -961,7 +984,9 @@ class LifecycleTracker:
                 errors += 1
                 logger.debug("status probe failed for %s: %s", deploy_id[:16], exc)
                 continue
-            self._apply_state(name, deploy_id, status, finalized_state, terminal_states)
+            outcome = self._apply_state(name, deploy_id, status, finalized_state, terminal_states)
+            if outcome is not None:
+                settled.append(outcome)
             with self._lock:
                 late = deploy_id in self._late_outcomes
             if not late:
@@ -1062,7 +1087,8 @@ class LifecycleTracker:
         Every write is gated on ``deploy_id in self._records`` under the
         lock: ``clear()`` runs between load phases while the sweep
         threads are alive, and a stale write after the clear would corrupt
-        the next phase's counts.
+        the next phase's counts. Returns ``(deploy_id, at, outcome)`` when
+        this answer settles the deploy for the settled listener.
         """
         now = time.time()
         with self._lock:
@@ -1074,6 +1100,7 @@ class LifecycleTracker:
             if outcome is not None:
                 self._apply_late_state(outcome, status, now, finalized_state, terminal_states)
                 return
+        settled = None
         if status.state == finalized_state:
             first_report = None
             with self._lock:
@@ -1085,6 +1112,7 @@ class LifecycleTracker:
                         first_report = record
                     if len(reported) == len(self._nodes):
                         self._finalization[deploy_id] = max(reported.values())
+                        settled = self._settle(deploy_id, now, "finalized")
             listener = self._finalized_listeners.get(name)
             if first_report is not None and listener is not None:
                 listener(first_report, status.latestBlockHash.hex())
@@ -1092,6 +1120,49 @@ class LifecycleTracker:
             with self._lock:
                 if deploy_id in self._records:
                     self._terminal[deploy_id] = terminal_states[status.state]
+                    settled = self._settle(deploy_id, now, terminal_states[status.state])
+        return settled
+
+    def _settle(self, deploy_id: str, now: float, outcome: str) -> Optional[tuple]:
+        """``(deploy_id, now, outcome)`` the first time ``deploy_id`` settles
+        while a settled listener is set, else None (lock held)."""
+        if self._settled_listener is None or deploy_id in self._settled_reported:
+            return None
+        self._settled_reported.add(deploy_id)
+        return deploy_id, now, outcome
+
+    def _report_settled(self, settled: List[tuple]) -> None:
+        """Hand each settlement of a sweep to the settled listener, after the
+        sweep's enrichment so its row carries the inclusion block."""
+        if not settled or self._settled_listener is None:
+            return
+        with self._lock:
+            rows = [
+                {**self._row(deploy_id), "settled_at": at, "outcome": outcome}
+                for deploy_id, at, outcome in settled
+                if deploy_id in self._records
+            ]
+        for row in rows:
+            self._settled_listener(row)
+
+    def _row(self, deploy_id: str) -> dict:
+        """One tracked deploy with each node's Finalized report time (lock held)."""
+        record = self._records[deploy_id]
+        return {
+            "deploy_id": deploy_id,
+            "phase": record.phase,
+            "kind": record.kind,
+            "validator": record.validator_name,
+            "sender": record.sender,
+            "refusals": record.refusals,
+            "rejections": self._rejections.get(deploy_id, 0),
+            "first_attempt": record.first_attempt_time,
+            "submit": record.submit_time,
+            "included": self._inclusion[deploy_id][1] if deploy_id in self._inclusion else None,
+            "block_number": self._inclusion[deploy_id][0] if deploy_id in self._inclusion else None,
+            "node_finalized": dict(self._node_finalization.get(deploy_id, {})),
+            "terminal": self._terminal.get(deploy_id),
+        }
 
     @staticmethod
     def _apply_late_state(outcome, status, now, finalized_state, terminal_states):
@@ -1205,25 +1276,37 @@ class LifecycleTracker:
     def deploy_rows(self) -> List[dict]:
         """Every tracked deploy with each node's Finalized report time (epoch s)."""
         with self._lock:
-            return [
-                {
-                    "deploy_id": deploy_id,
-                    "phase": record.phase,
-                    "kind": record.kind,
-                    "validator": record.validator_name,
-                    "sender": record.sender,
-                    "refusals": record.refusals,
-                    "rejections": self._rejections.get(deploy_id, 0),
-                    "first_attempt": record.first_attempt_time,
-                    "submit": record.submit_time,
-                    "included": self._inclusion[deploy_id][1]
-                    if deploy_id in self._inclusion
-                    else None,
-                    "node_finalized": dict(self._node_finalization.get(deploy_id, {})),
-                    "terminal": self._terminal.get(deploy_id),
-                }
-                for deploy_id, record in self._records.items()
-            ]
+            return [self._row(deploy_id) for deploy_id in self._records]
+
+    def progress_counts(self) -> dict:
+        """Cumulative counts over every deploy tracked since the last
+        ``clear()``: tracked, finalized on every node, terminal by state,
+        still unsettled, rejected by a merge at least once, and the same per
+        deploy kind."""
+        with self._lock:
+            by_kind: Dict[str, Dict[str, int]] = {}
+            terminal: Dict[str, int] = {}
+            for deploy_id, record in self._records.items():
+                k = by_kind.setdefault(
+                    record.kind, {"tracked": 0, "finalized": 0, "terminal": 0, "unsettled": 0}
+                )
+                k["tracked"] += 1
+                if deploy_id in self._finalization:
+                    k["finalized"] += 1
+                elif deploy_id in self._terminal:
+                    k["terminal"] += 1
+                    state = self._terminal[deploy_id]
+                    terminal[state] = terminal.get(state, 0) + 1
+                else:
+                    k["unsettled"] += 1
+            return {
+                "tracked": len(self._records),
+                "finalized": sum(k["finalized"] for k in by_kind.values()),
+                "terminal": terminal,
+                "unsettled": sum(k["unsettled"] for k in by_kind.values()),
+                "rejected_once": len(self._rejections),
+                "by_kind": by_kind,
+            }
 
     def wait_for_late_outcomes(self, timeout: float) -> bool:
         """Block until every late deploy is settled on every node, or timeout.
@@ -1311,6 +1394,7 @@ class LifecycleTracker:
             self._node_finalization.clear()
             self._finalization.clear()
             self._terminal.clear()
+            self._settled_reported.clear()
             self._block_numbers.clear()
             self._max_block = 0
 
