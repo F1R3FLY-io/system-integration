@@ -60,6 +60,7 @@ from .base import (
     RetiredLogSnapshot,
     archive_handles,
     archive_root_for,
+    genesis_pin_env,
     wait_for_deploy_queues,
     wait_for_handles_or_archive,
 )
@@ -123,6 +124,12 @@ def _parse_ps_time(value: str) -> float:
         return days * 86400 + seconds
     except (ValueError, IndexError):
         return 0.0
+
+
+def signing_record_path(data_dir: Path) -> Path:
+    """The signing record of the node whose data directory is ``data_dir``:
+    beside it, so removing the data leaves the record."""
+    return data_dir.parent / f"{data_dir.name}-signing" / "record"
 
 
 class SubprocessNodeHandle:
@@ -323,7 +330,16 @@ class SubprocessNodeHandle:
     def restart(self) -> None:
         """Stop the process, then re-spawn with the same args/env."""
         self._stop_once()
-        # Re-open log file in append mode so the restart history is kept.
+        self.start()
+
+    def start(self) -> None:
+        """Spawn a stopped node again with the same args/env, appending to its
+        log, once every port it listens on is free again: a port its previous
+        process served can stay in TIME_WAIT, which the node's bind refuses."""
+        if self.is_running():
+            raise RuntimeError(f"{self._name} is running")
+        for port in self._listen_ports():
+            PortAllocator.wait_for_port_free(port)
         self._log_fh = open(self._log_path, "a")
         self._proc = subprocess.Popen(
             self._spawn_args,
@@ -332,6 +348,28 @@ class SubprocessNodeHandle:
             env=self._spawn_env,
             start_new_session=True,
         )
+
+    def _listen_ports(self) -> List[int]:
+        """The ports the node's own command line has it listen on."""
+        flags = {
+            "--protocol-port",
+            "--api-port-grpc-external",
+            "--api-port-grpc-internal",
+            "--api-port-http",
+            "--api-port-admin-http",
+            "--discovery-port",
+        }
+        args = self._spawn_args
+        return [int(args[i + 1]) for i, arg in enumerate(args[:-1]) if arg in flags]
+
+    def wipe(self, keep_signing_record: bool) -> None:
+        """Delete a stopped node's data, and its signing record unless kept."""
+        if self.is_running():
+            raise RuntimeError(f"{self._name} must be stopped before its data is wiped")
+        shutil.rmtree(self._data_dir)
+        self._data_dir.mkdir()
+        if not keep_signing_record:
+            signing_record_path(self._data_dir).unlink()
 
     def _stop_once(self) -> None:
         """SIGTERM the process group; escalate to SIGKILL after 30s."""
@@ -368,6 +406,7 @@ class SubprocessNodeHandle:
     def remove(self) -> None:
         self._stop_once()
         shutil.rmtree(self._data_dir, ignore_errors=True)
+        shutil.rmtree(signing_record_path(self._data_dir).parent, ignore_errors=True)
 
     # ── Resource usage ──────────────────────────────────────────────
 
@@ -560,6 +599,7 @@ class SubprocessProvider:
         cpus: Optional[AbstractSet[int]] = None,
         client_ports: Optional[PortMapping] = None,
         shard: Optional[int] = None,
+        signing_record_of: Optional[SubprocessNodeHandle] = None,
     ) -> SubprocessNodeHandle:
         """Spawn a node process. ``cli_args`` is the list of arguments AFTER
         ``run`` (i.e. flags like ``--data-dir``, ``--bootstrap``, etc.).
@@ -569,10 +609,14 @@ class SubprocessProvider:
         ``client_ports``, if set, is the block whose gRPC external and HTTP
         ports the node listens on instead of those in ``ports``: a deploy
         queue serves those of ``ports``. ``shard``, if set, places the node's
-        data and log under that shard's directory and names the node after it."""
+        data and log under that shard's directory and names the node after it.
+        ``signing_record_of``, if set, is the node whose signing record this
+        one starts from a copy of."""
         root = self._session_root if shard is None else self._shard_root(shard)
         data_dir = root / role_key
         data_dir.mkdir(parents=True, exist_ok=not first_use_enabled())
+        if signing_record_of is not None:
+            self._copy_signing_record(signing_record_of, data_dir)
         log_path = root / f"{role_key}.log"
         listen = client_ports or ports
 
@@ -613,6 +657,7 @@ class SubprocessProvider:
         # + defaults.conf) drives log levels. A RUST_LOG set by the caller still passes
         # through via os.environ.copy() above and takes precedence.
         env.setdefault("OPENAI_ENABLED", "false")
+        env.update(self._signing_record_env(data_dir))
         if extra_env:
             env.update(extra_env)
 
@@ -638,6 +683,26 @@ class SubprocessProvider:
             tls_certificate_path=self._tls_certificate_path(cert_subdir, data_dir),
             identity=identity,
         )
+
+    @staticmethod
+    def _signing_record_env(data_dir: Path) -> dict:
+        """SIGNING_RECORD_PATH for the node whose data directory is
+        ``data_dir``: beside the data directory, so removing the data leaves
+        the record. conf/rust.conf and conf/standalone-dev.conf read it; a
+        node without a validator key never opens it."""
+        return {"SIGNING_RECORD_PATH": str(signing_record_path(data_dir))}
+
+    @staticmethod
+    def _copy_signing_record(source: SubprocessNodeHandle, data_dir: Path) -> None:
+        """Start the node whose data directory is ``data_dir`` from a copy of
+        ``source``'s signing record. ``source`` must sign nothing while the
+        copy is made."""
+        record = signing_record_path(source.data_dir)
+        if not record.is_file():
+            raise FileNotFoundError(f"{source.name} has no signing record at {record}")
+        target = signing_record_path(data_dir)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(record, target)
 
     def _tls_certificate_path(self, cert_subdir: Optional[str], data_dir: Path) -> Path:
         # Without a shipped keypair the node generates one in its data dir.
@@ -837,6 +902,10 @@ class SubprocessProvider:
                 f"--bonds-file={genesis_dir}/bonds.txt",
                 f"--wallets-file={genesis_dir}/wallets.txt",
             ]
+            # The observer checks genesis against the inputs genesis is
+            # built from, the threshold among them.
+            if config.ftt is not None:
+                ro_cli.append(f"--fault-tolerance-threshold={config.ftt}")
             ro_cli += _extra_cli("readonly")
             handles.append(
                 self._spawn(
@@ -920,6 +989,9 @@ class SubprocessProvider:
         try:
             handle.stop()
             shutil.move(str(handle.data_dir), str(target))
+            signing = signing_record_path(handle.data_dir).parent
+            if signing.exists():
+                shutil.move(str(signing), str(signing_record_path(target).parent))
         except Exception as exc:
             logger.warning(
                 "Could not keep the data of %s at %s (%s: %s); it stays at %s",
@@ -1248,6 +1320,7 @@ class SubprocessProvider:
         # + defaults.conf) drives log levels. A RUST_LOG set by the caller still passes
         # through via os.environ.copy() above and takes precedence.
         env.setdefault("OPENAI_ENABLED", "false")
+        env.update(self._signing_record_env(data_dir))
 
         log_fh = open(log_path, log_mode)
         proc = subprocess.Popen(
@@ -1293,12 +1366,15 @@ class SubprocessProvider:
         node_config: NodeConfig,
         bootstrap_handle: SubprocessNodeHandle,
         wait_running: bool = True,
+        signing_record_of: Optional[SubprocessNodeHandle] = None,
     ) -> SubprocessNodeHandle:
         """Add a joiner or observer node to an existing shard.
 
         Role is taken from ``node_config.role``. JOINER attaches with
         validator identity (proposes); READONLY attaches without
-        identity and with ``--heartbeat-disabled`` (sync-only).
+        identity and with ``--heartbeat-disabled`` (sync-only). A joiner
+        given ``signing_record_of`` starts from a copy of that node's signing
+        record.
 
         ``shard_network`` is the synthetic network name returned by
         ``bootstrap_handle.network_name``; it isn't a real network here but
@@ -1340,6 +1416,8 @@ class SubprocessProvider:
             cli_args=cli,
             cert_subdir=None,  # joiners/observers auto-generate
             identity=identity,
+            extra_env=genesis_pin_env(bootstrap_handle),
+            signing_record_of=signing_record_of,
         )
 
         self._active_handles.append(handle)

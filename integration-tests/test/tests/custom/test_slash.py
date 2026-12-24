@@ -18,7 +18,6 @@ from __future__ import annotations
 import logging
 import os
 import re
-import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -32,7 +31,9 @@ from f1r3fly.pb.CasperMessage_pb2 import BlockMessageProto as BlockMessage
 from f1r3fly.pb.CasperMessage_pb2 import JustificationProto as Justification
 from f1r3fly.pb.CasperMessage_pb2 import (
     ProcessedSystemDeployProto,
+    RecoveryCommitmentProto,
     SlashSystemDeployDataProto,
+    StatementProto,
     SystemDeployDataProto,
 )
 from f1r3fly.pb.routing_pb2 import Header
@@ -56,10 +57,11 @@ from ...infra.p2p_client import (
     NodeClient,
     generate_block_hash,
     p2p_protocol_client,
+    require_p2p_reply_path,
     slash_evidence,
 )
 from ...infra.polling import poll_until, wait_for_block_visible, wait_for_log_match
-from ...infra.providers.docker import DockerProvider
+from ...infra.restore import assert_sequence_resumed, blocks_of
 from ...infra.shard import Shard
 from ...infra.slashing import (
     assert_reissues_allowed,
@@ -92,7 +94,11 @@ _EPOCH_LENGTH = {"--epoch-length": "10"}
 
 _REISSUES_SEEN: List[str] = []
 
-Evidence = Tuple[bytes, bytes]
+# The node's refusal while its validator waits for peers to commit to its
+# recovery.
+_RECOVERING = "a restore dropped this key's latest blocks"
+
+Evidence = Tuple[bytes, ...]
 
 
 @contextmanager
@@ -105,16 +111,15 @@ def _live_shard(
     An attacker validator (named by role) proposes only when the test tells
     it to, so a block it is about to forge from is still its latest.
     """
-    if isinstance(provider, DockerProvider) and sys.platform != "linux":
-        pytest.skip("Docker containers reach the test process only with native Linux networking")
+    require_p2p_reply_path(provider)
     if (
-        not hasattr(crypto, "block_commitment")
+        not hasattr(crypto, "equivocation_slash")
         or not hasattr(crypto, "commitment_hash")
         or "chainId" not in Header.DESCRIPTOR.fields_by_name
-        or not {"first", "second"}
+        or not {"first", "second", "firstLink", "secondLink"}
         <= set(SlashSystemDeployDataProto.DESCRIPTOR.fields_by_name.keys())
     ):
-        pytest.fail("The slashing suite requires a pyf1r3fly build with signed block commitments")
+        pytest.fail("The slashing suite requires a pyf1r3fly build with linked slash evidence")
     config = ShardConfig(
         bonds=_BONDS,
         heartbeat=True,
@@ -181,9 +186,29 @@ def _fetch(client: NodeClient, block_hash: str, node: Node) -> BlockMessage:
 
 def _attacker_block(client: NodeClient, node: Node, identity, nodes: Sequence[Node], timeouts):
     """A block the attacker ``identity`` proposes with a fresh deploy, finalized
-    on every node in ``nodes``: its latest block until it proposes again."""
+    on every node in ``nodes``: its latest block until it proposes again.
+
+    An attacker whose node joined after the chain moved past genesis restored
+    a later block with an empty signing record, so it recovers first: it is
+    held until its peers commit, and that block is its recovery."""
+    from f1r3fly.client import F1r3flyClientException
+
     node.deploy_string(_HELLO, identity.private_key())
-    block_hash = node.propose()
+
+    def _proposed():
+        try:
+            return node.propose()
+        except F1r3flyClientException as exc:
+            if _RECOVERING in str(exc):
+                return None
+            raise
+
+    block_hash = poll_until(
+        _proposed,
+        timeout=timeouts.finalization * 5,
+        interval=timeouts.poll_interval,
+        description=f"{identity.name} proposes once its peers commit to its recovery",
+    )
     for peer in nodes:
         wait_for_block_visible(peer, block_hash, timeouts.finalization)
     assert_block_finalized_on_all_nodes(nodes, block_hash, timeout=timeouts.finalization * 5)
@@ -242,6 +267,34 @@ def _copy(block: BlockMessage) -> BlockMessage:
     return forged
 
 
+def _silence_above(
+    client: NodeClient,
+    paused: _Paused,
+    node: Node,
+    identity,
+    ro: Node,
+    running,
+    timeouts,
+    height: int,
+):
+    """Silence ``identity``'s node as ``_silence`` does, once its latest block's
+    previous block is at ``height`` or above, and return both blocks. A node
+    drops a block it did not ask for below the block it started from, and a
+    validator that missed the genesis ceremony starts from a later block; it
+    never finalizes below that block, so its finalized height bounds it. A
+    validator's later block can stand lower than its earlier one, so the
+    previous block is checked, and the node resumed and silenced again until
+    it is high enough."""
+    min_seq = 2
+    while True:
+        latest = _silence(client, paused, node, identity, ro, running, timeouts, min_seq=min_seq)
+        earlier = _fetch(client, _own_justification(latest).latestBlockHash.hex(), ro)
+        if earlier.body.state.blockNumber >= height:
+            return latest, earlier
+        paused.resume(node)
+        min_seq = latest.seqNum + 1
+
+
 def _own_justification(block: BlockMessage) -> Justification:
     return next(j for j in block.justifications if j.validator == block.sender)
 
@@ -259,8 +312,14 @@ def _next_block(latest: BlockMessage, sender) -> BlockMessage:
     """``sender``'s next block after ``latest``, its latest block: one sequence
     number on, built on ``latest`` alone, with a deploy no block carries. Once
     sent, the sender cannot sign another block at that sequence number without
-    equivocating."""
+    equivocating.
+
+    It carries none of ``latest``'s statements: the node judges statements
+    before it replays a block, so a committee handoff copied from ``latest``
+    would be the verdict instead of the offence the test sends. A block need
+    not carry a handoff its floor calls for."""
     block = _copy(latest)
+    del block.body.statements[:]
     block.seqNum = latest.seqNum + 1
     block.body.state.blockNumber = latest.body.state.blockNumber + 1
     block.header.ClearField("parentsHashList")
@@ -291,19 +350,47 @@ def _evidence(a: BlockMessage, b: BlockMessage) -> Evidence:
 
 def _slash_deploy(a: BlockMessage, b: BlockMessage, issuer) -> ProcessedSystemDeployProto:
     """A slash whose evidence is the commitments of ``a`` and ``b``, ordered by
-    the hash each commits to."""
-    first, second = sorted(
-        (crypto.block_commitment(a), crypto.block_commitment(b)), key=crypto.commitment_hash
-    )
+    the hash each commits to, each with the previous block it names."""
     return ProcessedSystemDeployProto(
         systemDeploy=SystemDeployDataProto(
-            slashSystemDeploy=SlashSystemDeployDataProto(
-                issuerPublicKey=bytes.fromhex(issuer.public_hex),
-                first=first,
-                second=second,
-            )
+            slashSystemDeploy=crypto.equivocation_slash(a, b, bytes.fromhex(issuer.public_hex))
         ),
     )
+
+
+_KEPT_LIE = re.compile(r"Keeping evidence of a false recovery commitment")
+
+
+def _false_commitment(client: NodeClient, ro: Node, latest: BlockMessage) -> BlockMessage:
+    """v3's next block after ``latest``, its latest block, citing v4's block
+    before the one ``latest`` cites and carrying a new recovery commitment to
+    v4 that names it. ``latest`` shows v3 held the later block, so the
+    commitment is false. The node refuses the block for citing a lower block
+    of v4 than v3's previous block did."""
+    target = bytes.fromhex(VALIDATOR4_ID.public_hex)
+    later = _fetch(
+        client,
+        next(j for j in latest.justifications if j.validator == target).latestBlockHash.hex(),
+        ro,
+    )
+    earlier = _fetch(client, _own_justification(later).latestBlockHash.hex(), ro)
+    assert earlier.sender == target and earlier.seqNum == later.seqNum - 1
+    block = _next_block(latest, VALIDATOR3_ID)
+    cited = next(j for j in block.justifications if j.validator == target)
+    cited.latestBlockHash = earlier.blockHash
+    epoch_length = int(ro.api_get("/epoch")["epochLength"])
+    block.body.statements.append(
+        StatementProto(
+            recoveryCommitment=RecoveryCommitmentProto(
+                target=target,
+                recoveryId=os.urandom(32),
+                latestHash=earlier.blockHash,
+                latestSeq=earlier.seqNum,
+                sinceEpoch=block.body.state.blockNumber // epoch_length,
+            )
+        )
+    )
+    return block
 
 
 def _equivocate(
@@ -1092,6 +1179,10 @@ def test_equivocation_is_slashed_network_wide(provider, timeouts) -> None:
        ``InvalidTransaction``, and no node finalizes it.
     3. v3's next block slashes v1 again; v4 and the observer reject it, since
        v1 has no stake left, and v3 stays silent.
+    4. v3 signs another next block that commits, for v4's recovery, to a
+       block of v4 below the one v3's previous block cites. v4 and the
+       observer reject it and keep the evidence that the commitment is false,
+       and v3 is slashed for it.
 
     After each slash: it finalizes on every running node, once; finalized
     stake and the committee agree everywhere; every honest validator still
@@ -1105,8 +1196,16 @@ def test_equivocation_is_slashed_network_wide(provider, timeouts) -> None:
         paused = _Paused()
         try:
             running = [v2, v3, v4, ro, shard.boot]
-            latest = _silence(client, paused, v1, VALIDATOR1_ID, ro, running, timeouts, min_seq=2)
-            earlier = _fetch(client, _own_justification(latest).latestBlockHash.hex(), ro)
+            latest, earlier = _silence_above(
+                client,
+                paused,
+                v1,
+                VALIDATOR1_ID,
+                ro,
+                running,
+                timeouts,
+                v2.last_finalized_block().blockInfo.blockNumber,
+            )
             assert earlier.sender == latest.sender and earlier.seqNum == latest.seqNum - 1
             sibling1 = _copy(earlier)
             sibling1.extraBytes = sibling1.extraBytes + b"\x00"
@@ -1183,6 +1282,18 @@ def test_equivocation_is_slashed_network_wide(provider, timeouts) -> None:
             )
             _assert_never_finalized(running, again_hash)
             _await_finalized_stake(ro, stake, timeouts, "unchanged by the second slash")
+            _assert_validators_live([(v4, VALIDATOR4_ID)], running, timeouts)
+
+            lie = _false_commitment(client, ro, t3)
+            lie_hash = _seal(lie, VALIDATOR3_ID)
+            _inject(client, lie, [v4, ro], _recorded(lie_hash, r"\w+"), timeouts)
+            for node in (v4, ro):
+                wait_for_log_match(node, _KEPT_LIE, timeouts.command)
+            stake[VALIDATOR3_ID.public_hex] = 0
+            _assert_slashed_once_everywhere(
+                client, ro, running, VALIDATOR3_ID, (lie_hash,), stake, start, timeouts
+            )
+            _assert_never_finalized(running, lie_hash)
             _assert_validators_live([(v4, VALIDATOR4_ID)], running, timeouts)
         finally:
             paused.resume_all()
@@ -1281,8 +1392,9 @@ def _give_missing(
 @pytest.mark.timeout(2400)
 @pytest.mark.allow_forbidden_patterns("RecordingInvalidBlock")
 def test_twins_are_judged_alike_whichever_arrives_first(provider, timeouts) -> None:
-    """v1 runs two nodes with one key, and each proposes a block carrying its
-    own deploy at the same sequence number, then goes quiet. v2 and v3
+    """v1 runs two nodes with one key, the second started from a copy of the
+    first's signing record once v1 has signed a block, and each proposes a block carrying its own deploy
+    at the same sequence number, then goes quiet. v2 and v3
     receive v1's block first, and v2 builds on it; v4 receives the other
     node's block first. A node learns of a block from an announcement and
     then asks the announcer for it, so a node receives a block only from the
@@ -1301,6 +1413,7 @@ def test_twins_are_judged_alike_whichever_arrives_first(provider, timeouts) -> N
         v3, v4 = shard.node("validator3"), shard.node("validator4")
         ro, boot = shard.readonly, shard.boot
         start = ro.last_finalized_block().blockInfo.blockNumber
+        _attacker_block(client, v1, VALIDATOR1_ID, [v2, v3, v4, ro, boot], timeouts)
         double = shard.attach_joiner(
             ValidatorIdentity(
                 name="validator1-double",
@@ -1308,6 +1421,7 @@ def test_twins_are_judged_alike_whichever_arrives_first(provider, timeouts) -> N
                 public_hex=VALIDATOR1_ID.public_hex,
             ),
             cli_options={"--heartbeat-disabled": "", **_EPOCH_LENGTH},
+            signing_record_of=v1,
         )
         lfb_info = ro.last_finalized_block().blockInfo
         lfb = lfb_info.blockHash
@@ -1388,22 +1502,48 @@ def test_twins_are_judged_alike_whichever_arrives_first(provider, timeouts) -> N
 
 
 @pytest.mark.timeout(2400)
-def test_uneven_proposing_is_not_punished(provider, timeouts) -> None:
-    """v2 stays silent for 40 blocks while the others propose, then returns.
-    Nobody is slashed, stake and the committee are unchanged on every node,
-    and v2 gets blocks finalized again."""
-    with _live_shard(provider, timeouts, "uneven-proposing") as (shard, client):
+@pytest.mark.parametrize("absence", ["paused", "restored-with-record", "restored-without-record"])
+def test_uneven_proposing_is_not_punished(provider, timeouts, absence: str) -> None:
+    """v2 stays silent for 40 blocks while the others propose, then returns:
+    paused, or with its data wiped and restored from its peers, with or
+    without its signing record. Nobody is slashed, stake and the committee are
+    unchanged on every node, and v2 gets blocks finalized again.
+
+    A restored v2 signs above every block it signed before. Without its
+    record it recovers first, to its latest block, which its peers hold."""
+    with _live_shard(provider, timeouts, f"uneven-proposing-{absence}") as (shard, client):
         v1, v2 = shard.node("validator1"), shard.node("validator2")
         v3, v4 = shard.node("validator3"), shard.node("validator4")
         ro, nodes = shard.readonly, shard.all_nodes
         start = ro.last_finalized_block().blockInfo.blockNumber
         running = [v1, v3, v4, ro, shard.boot]
-        paused = _Paused()
-        paused.pause(v2)
-        try:
-            assert_chain_advances(running, start + 40, timeouts.blocks(60), label="v2 silent")
-        finally:
-            paused.resume_all()
+        if absence == "paused":
+            paused = _Paused()
+            paused.pause(v2)
+            try:
+                assert_chain_advances(running, start + 40, timeouts.blocks(60), label="v2 silent")
+            finally:
+                paused.resume_all()
+        else:
+            poll_until(
+                predicate=lambda: blocks_of(ro, VALIDATOR2_ID) or None,
+                timeout=timeouts.blocks(10),
+                interval=timeouts.poll_interval,
+                description="a block of v2 held by the observer before v2 stops",
+            )
+            v2.stop()
+            assert_chain_advances(running, start + 40, timeouts.blocks(60), label="v2 stopped")
+            before = blocks_of(ro, VALIDATOR2_ID)
+            v2.wipe(keep_signing_record=absence == "restored-with-record")
+            v2.start(timeouts.node_startup)
+            assert_sequence_resumed(
+                client,
+                ro,
+                VALIDATOR2_ID,
+                before,
+                recovered=absence == "restored-without-record",
+                timeout=timeouts.finalization * 5,
+            )
         _assert_validators_live([(v2, VALIDATOR2_ID)], nodes, timeouts)
         assert _finalized_slashes(client, ro, start) == {}
         _await_finalized_stake(ro, _GENESIS_BONDS, timeouts, "unchanged")

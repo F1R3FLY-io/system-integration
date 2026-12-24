@@ -47,6 +47,7 @@ from ...infra.assertions import (
     assert_chain_advances,
     assert_deploy_block_finalized_on_all_nodes,
     assert_deploy_errored,
+    assert_fresh_observer_syncs,
     await_balance_converges_on_all_nodes,
     collect_forensics,
     common_finalized_anchor,
@@ -440,9 +441,9 @@ def _activate_and_verify_participation(shard, ro, proposer, joiner, identity, bo
     proposer_role = proposer.name.split(".")[-1]
     proposer_id = _GENESIS_BY_NAME[proposer_role]
 
-    # 5. Advance past the epoch boundary (activation). Matches retired
-    # (finalization * 2): the boundary is multiple blocks out under load.
-    epoch_target = bond_block.blockNumber + _EPOCH_LENGTH
+    # 5. Advance past two epoch boundaries: the first picks the joiner, the
+    # second activates it. Multiple blocks out under load.
+    epoch_target = bond_block.blockNumber + 2 * _EPOCH_LENGTH
 
     # Reaching the epoch boundary is an inherently multi-block wait; with bg off,
     # block production is heartbeat-paced, so use epoch_transition, not finalization * 2.
@@ -457,7 +458,7 @@ def _activate_and_verify_participation(shard, ro, proposer, joiner, identity, bo
 
     poll_until(
         predicate=_joiner_activated,
-        timeout=timeouts.epoch_transition * 3,
+        timeout=timeouts.epoch_transition * 6,
         interval=timeouts.poll_interval,
         description=f"{identity.name} active on joiner after epoch boundary #{epoch_target}",
     )
@@ -1295,12 +1296,31 @@ def _run_lifecycle(shard, v1, v2, v3, ro, v4_pk, v5_pk, v6_pk, bg, timeouts) -> 
         "phase5-post-shrink",
         volatile=frozenset({v4_pk, v5_pk}),
     )
-    sb = v1.last_finalized_block()
+
+    # The ledger and /validators move at the epoch boundary; a block's bonds
+    # field is its floor's committee, which follows once a block above the
+    # boundary is finalized.
+    def _post_shrink_lfb():
+        lfb = v1.last_finalized_block()
+        bonds = {b.validator: parse_amount(b.stake) for b in lfb.blockInfo.bonds}
+        return lfb if bonds == expected_post_shrink else None
+
+    sb = poll_until(
+        _post_shrink_lfb,
+        timeout=timeouts.epoch_transition * 3,
+        interval=timeouts.poll_interval,
+        description="phase5: v1's LFB committee is the post-shrink committee",
+    )
     sb_bonds = {b.validator: parse_amount(b.stake) for b in sb.blockInfo.bonds}
     assert_bonds_map_consistent_across_nodes(
         shard.all_nodes, sb.blockInfo.blockHash, sb_bonds, timeout=timeouts.finalization * 3
     )
     logging.info("Phase 5: epoch-move shrank V4,V5 out + V6 active; FS bonds node-identical")
+    # A node joining now restores across a committee that changed since
+    # genesis: its anchor's proof follows the recorded committee handoffs.
+    assert_fresh_observer_syncs(
+        shard, v1, len(expected_post_shrink), timeouts, label="Phase 5 observer"
+    )
 
     # ── Phase 6: reward window 2 — withdrawn V4,V5 frozen; V6,genesis accrue ──
     # Self-driven netPhlo again (dedicated reward vault). Active validators (V6,
