@@ -228,8 +228,11 @@ class Shard:
         cli_options: Optional[Dict[str, str]] = None,
         cli_flags: Optional[set] = None,
         wait_running: bool = True,
+        signing_record_of: Optional[Node] = None,
     ) -> Node:
-        """Attach a persistent joiner to this shard.
+        """Attach a persistent joiner to this shard. Given
+        ``signing_record_of``, it starts from a copy of that node's signing
+        record, as a second node of one validator would.
 
         Unlike ``add_joiner`` (context-managed, transient), the joiner
         becomes part of the shard for the remainder of its lifetime:
@@ -252,11 +255,15 @@ class Shard:
             cli_flags=frozenset(cli_flags or set()),
             cli_options=cli_options or {},
         )
+        copy_from = (
+            {} if signing_record_of is None else {"signing_record_of": signing_record_of.handle}
+        )
         handle = self._provider.add_node(
             shard_network=self.network_name,
             node_config=node_config,
             bootstrap_handle=self._handles[0],
             wait_running=wait_running,
+            **copy_from,
         )
         joiner = Node(handle=handle, role=NodeRole.JOINER, identity=identity)
         self._handles.append(handle)

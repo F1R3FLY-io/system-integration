@@ -1120,3 +1120,68 @@ def await_balance_converges_on_all_nodes(nodes, vault_addr: str, expected, timeo
         what=f"balance({vault_addr[:12]})",
         **kw,
     )
+
+
+def assert_fresh_observer_syncs(shard, reference, committee_size: int, timeouts, *, label: str):
+    """Attach a fresh observer to ``shard`` and require it to restore from
+    its peers, to finalize at or above the height ``reference`` had finalized
+    when it attached, with the same committee of ``committee_size``
+    validators on both, and to keep within ``_OBSERVER_DRIFT`` blocks of
+    ``reference`` afterwards. Returns the observer.
+
+    The observer and ``reference`` finalize independently once the observer
+    runs, and a readonly node ingests by gossip only, so it trails by a few
+    blocks: the check uses the observer's own LFB, which reaches the height
+    the caller's committee holds at, not a block pinned at attach time."""
+    from .polling import poll_until, wait_for_block_visible
+
+    attached_at = reference.last_finalized_block().blockInfo.blockNumber
+    observer = shard.attach_observer()
+
+    def _within_drift():
+        ours = observer.last_finalized_block().blockInfo.blockNumber
+        theirs = reference.last_finalized_block().blockInfo.blockNumber
+        return abs(theirs - ours) <= _OBSERVER_DRIFT
+
+    poll_until(
+        lambda: observer.last_finalized_block().blockInfo.blockNumber >= attached_at,
+        timeout=timeouts.finalization * 4,
+        interval=3.0,
+        description=f"{label}: observer finalizes #{attached_at}, {reference.name}'s LFB at attach",
+    )
+    observer_lfb = observer.last_finalized_block().blockInfo
+    committee = {b.validator: parse_amount(b.stake) for b in observer_lfb.bonds}
+    assert len(committee) == committee_size, (
+        f"{label}: observer LFB #{observer_lfb.blockNumber} has {len(committee)} bonds, "
+        f"expected {committee_size}: {sorted(committee)}"
+    )
+    wait_for_block_visible(reference, observer_lfb.blockHash, timeout=timeouts.finalization * 2)
+    assert_block_finalized_on_all_nodes(
+        [reference, observer], observer_lfb.blockHash, timeout=timeouts.finalization * 3
+    )
+    assert_bonds_map_consistent_across_nodes(
+        [reference, observer], observer_lfb.blockHash, committee
+    )
+    poll_until(
+        _within_drift,
+        timeout=timeouts.finalization * 3,
+        interval=3.0,
+        description=f"{label}: observer LFB stays within {_OBSERVER_DRIFT} blocks",
+    )
+    ours = observer.last_finalized_block().blockInfo.blockNumber
+    theirs = reference.last_finalized_block().blockInfo.blockNumber
+    logging.info(
+        "%s: observer %s restored; LFB #%d (%s #%d, drift %d block(s))",
+        label,
+        observer.name,
+        ours,
+        reference.name,
+        theirs,
+        theirs - ours,
+    )
+    return observer
+
+
+# A readonly observer's LFB trails a proposer's by 3-7 blocks at steady state
+# under load.
+_OBSERVER_DRIFT = 10
