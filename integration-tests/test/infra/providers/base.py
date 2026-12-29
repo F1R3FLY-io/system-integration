@@ -119,6 +119,16 @@ class NodeHandle(typing_extensions.Protocol):
         """Restart the node (Docker restart / K8s pod delete)."""
         ...
 
+    def start(self) -> None:
+        """Start a stopped node with the configuration it was created with."""
+        ...
+
+    def wipe(self, keep_signing_record: bool) -> None:
+        """Delete a stopped node's data, and its signing record unless
+        ``keep_signing_record``; a validator started again restores from its
+        peers, as an operator's restore does."""
+        ...
+
     def pause(self) -> None:
         """Pause the node to simulate network partition.
 
@@ -216,10 +226,13 @@ class Provider(typing_extensions.Protocol):
         shard_network: str,
         node_config: NodeConfig,
         bootstrap_handle: NodeHandle,
+        signing_record_of: Optional[NodeHandle] = None,
     ) -> NodeHandle:
         """Add a joiner/observer node to an existing shard network.
 
-        The joiner bootstraps from ``bootstrap_handle``'s address.
+        The joiner bootstraps from ``bootstrap_handle``'s address. A joiner
+        given ``signing_record_of`` starts from a copy of that node's signing
+        record.
         """
         ...
 
@@ -353,6 +366,22 @@ def archive_handles(handles: Sequence[NodeHandle], archive_dir: Path) -> None:
             h.archive_log(archive_dir / f"{h.name}.log")
         except Exception as e:  # pragma: no cover — defensive
             logger.warning("archive_handles: %s failed: %s", h.name, e)
+
+
+GENESIS_BLOCK_HASH = "GENESIS_BLOCK_HASH"
+
+
+def genesis_pin_env(bootstrap: NodeHandle) -> dict:
+    """The genesis pin for a node joining ``bootstrap``'s shard: the chain id
+    the bootstrap reports in ``/api/status``, as GENESIS_BLOCK_HASH, which
+    conf/rust.conf reads. Empty when the bootstrap reports none: a node
+    built before the field, or one that does not know its chain yet."""
+    status = requests.get(
+        f"http://{bootstrap.grpc_host}:{bootstrap.ports.http}/api/status", timeout=30
+    )
+    status.raise_for_status()
+    chain_id = status.json().get("chainId")
+    return {GENESIS_BLOCK_HASH: chain_id} if chain_id else {}
 
 
 def wait_for_deploy_queues(status_urls: Sequence[str], timeout: float) -> None:

@@ -8,7 +8,8 @@ collide.
 Resource naming (``scope`` = ``{session_id}-s{shard_ordinal}``):
   - Container names: ``rnode.test.{scope}.{role}``
   - Network: ``f1r3fly-test-{scope}``
-  - Volumes: short ``{role}-data`` names, project-prefixed by compose
+  - Volumes: short ``{role}-data`` names, and ``{role}-signing`` for nodes
+    with a validator key, project-prefixed by compose
   - Rust-only (no Scala/JVM support)
   - All resources registered with ``DockerCleanupRegistry``
 """
@@ -53,6 +54,13 @@ NODE_LOG_SINK_ARGS: List[str] = ["--log-sink=file"]
 
 DEPLOY_QUEUE_ENTRYPOINT = "/opt/docker/bin/deploy-queue"
 
+# A node with a validator key keeps a record of the last block it signed, on a
+# volume of its own so that removing the data volume leaves it.
+# conf/rust.conf and conf/standalone-dev.conf read the path from
+# SIGNING_RECORD_PATH.
+SIGNING_RECORD_DIR = "/var/lib/rnode-signing"
+SIGNING_RECORD_PATH = f"{SIGNING_RECORD_DIR}/record"
+
 
 def generate_compose(
     config: ShardConfig,
@@ -83,6 +91,9 @@ def generate_compose(
     def volume_name(role: str) -> str:
         # Short name — Docker Compose prepends the project name (test-{scope})
         return f"{role}-data"
+
+    def signing_volume_name(role: str) -> str:
+        return f"{role}-signing"
 
     bootstrap_host = container_name("boot")
     bootstrap_url = f"rnode://{BOOTSTRAP_NODE_ID}@{bootstrap_host}?protocol=40400&discovery=40404"
@@ -134,6 +145,7 @@ def generate_compose(
         ],
         "volumes": [
             f"{volume_name('boot')}:/var/lib/rnode",
+            f"{signing_volume_name('boot')}:{SIGNING_RECORD_DIR}",
             f"{paths.rust_conf}:/var/lib/rnode/rnode.conf",
             f"{genesis_dir}/wallets.txt:/var/lib/rnode/genesis/wallets.txt",
             f"{genesis_dir}/bonds.txt:/var/lib/rnode/genesis/bonds.txt",
@@ -142,6 +154,7 @@ def generate_compose(
         ],
         "environment": [
             "OPENAI_ENABLED=false",
+            f"SIGNING_RECORD_PATH={SIGNING_RECORD_PATH}",
             # RUST_LOG only passes through when the caller set it; RUST_LOG fully
             # overrides the node's logging.filter (conf/rust.conf), which
             # otherwise drives log levels — same contract as the subprocess
@@ -151,6 +164,7 @@ def generate_compose(
     }
     registry.register_container(bootstrap_host)
     registry.register_volume(volume_name("boot"))
+    registry.register_volume(signing_volume_name("boot"))
 
     # ── Validator nodes ──
     for idx, (identity, _stake) in enumerate(config.bonds):
@@ -224,6 +238,7 @@ def generate_compose(
             ],
             "volumes": [
                 f"{volume_name(node_key)}:/var/lib/rnode",
+                f"{signing_volume_name(node_key)}:{SIGNING_RECORD_DIR}",
                 f"{paths.rust_conf}:/var/lib/rnode/rnode.conf",
                 f"{genesis_dir}/wallets.txt:/var/lib/rnode/genesis/wallets.txt",
                 f"{genesis_dir}/bonds.txt:/var/lib/rnode/genesis/bonds.txt",
@@ -232,6 +247,7 @@ def generate_compose(
             ],
             "environment": [
                 "OPENAI_ENABLED=false",
+                f"SIGNING_RECORD_PATH={SIGNING_RECORD_PATH}",
                 # RUST_LOG only passes through when the caller set it; RUST_LOG fully
                 # overrides the node's logging.filter (conf/rust.conf), which
                 # otherwise drives log levels — same contract as the subprocess
@@ -241,6 +257,7 @@ def generate_compose(
         }
         registry.register_container(host)
         registry.register_volume(volume_name(node_key))
+        registry.register_volume(signing_volume_name(node_key))
 
     # ── Readonly observer (optional) ──
     if config.include_readonly:
@@ -256,7 +273,12 @@ def generate_compose(
             "--no-upnp",
             "--allow-private-addresses",
             "--heartbeat-disabled",  # readonly never proposes regardless of shard config
-        ] + _extra_cli(ro_key)
+        ]
+        # The observer checks genesis against the inputs genesis is built
+        # from, the threshold among them.
+        if config.ftt is not None:
+            ro_command.append(f"--fault-tolerance-threshold={config.ftt}")
+        ro_command += _extra_cli(ro_key)
 
         services[ro_key] = {
             "image": config.effective_image,
@@ -298,8 +320,12 @@ def generate_compose(
         services[node_key]["cpuset"] = ",".join(map(str, sorted(cpus)))
 
     # ── Compose structure ──
-    all_volumes = [volume_name("boot")]
-    all_volumes += [volume_name(f"validator{i + 1}") for i in range(len(config.bonds))]
+    all_volumes = [volume_name("boot"), signing_volume_name("boot")]
+    for i in range(len(config.bonds)):
+        all_volumes += [
+            volume_name(f"validator{i + 1}"),
+            signing_volume_name(f"validator{i + 1}"),
+        ]
     if config.deploy_queue:
         all_volumes += [volume_name(deploy_queue_key(i + 1)) for i in range(len(config.bonds))]
     if config.include_readonly:
