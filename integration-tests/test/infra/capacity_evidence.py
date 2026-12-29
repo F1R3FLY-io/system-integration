@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import shutil
+import tempfile
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from pathlib import Path
@@ -89,7 +90,11 @@ class CapacityEvidence:
         self.settle_seconds = settle_seconds
         self.setup_failed = False
         self._sleep = sleep
-        self._started = time.time()
+        # File times come from the kernel's coarse clock, a few milliseconds behind
+        # time.time(), so the session start is read from a file stamped the same way.
+        self.root.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=self.root) as stamp:
+            self._started = os.stat(stamp.name).st_mtime
         self._nodes: Sequence = ()
         self._lfb_start: Dict[str, Optional[int]] = {}
         self._scrapes = ThreadPoolExecutor(max_workers=8, thread_name_prefix="evidence-metrics")
