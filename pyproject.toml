@@ -28,7 +28,7 @@ typing-extensions = "*"
 urllib3 = ">=1.24.2"
 eth-hash = { version = "*", extras = ["pycryptodome"] }
 pycryptodome = "*"
-pyf1r3fly = { git = "https://github.com/F1R3FLY-io/pyf1r3fly.git", rev = "4004c357e1aa98a403d15119f63c1d35f4da56e6" }
+pyf1r3fly = { git = "https://github.com/F1R3FLY-io/pyf1r3fly.git", rev = "1e9069c80f8023e932b8755145aeb9c18d9404bc" }
 requests = "*"
 pytest-timeout = "^2.4.0"
 pytest-instafail = "^0.5.0"
