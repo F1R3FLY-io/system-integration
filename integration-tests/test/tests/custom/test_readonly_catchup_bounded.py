@@ -5,6 +5,10 @@ attached and must converge to the shard's canonical state while its `/api/status
 keeps answering and its resident memory stays under the ceiling shared with the
 overload regression. Converging by wedging the API or ballooning memory is not
 converging.
+
+An observer that falls behind while running must also catch up when its peers'
+block-store GC has deleted the bodies it would request: it syncs the finalized
+state again in the same process instead of requesting pruned blocks forever.
 """
 
 import threading
@@ -15,7 +19,9 @@ import requests
 
 from ...infra.config import deterministic_history_shard_config
 from ...infra.keys import VALIDATOR1_ID
+from ...infra.log_events import marker
 from ...infra.polling import (
+    poll_until,
     propose_until_included,
     wait_for_block_visible,
     wait_for_lfb_at_least,
@@ -50,6 +56,26 @@ _MIN_RESPONSIVE_SHARE = 0.95
 # to be in budget.
 _MIN_PROBES = 5
 
+# Retention parameters of the GC shard. Block-store GC deletes bodies more than
+# `max-parent-depth + mergeable-channels-gc-depth-buffer + deploy-lifespan` below
+# its anchor; the depth buffer keeps the node default of 10.
+_GC_MAX_PARENT_DEPTH = 10
+_GC_DEPLOY_LIFESPAN = 20
+_GC_HORIZON = _GC_MAX_PARENT_DEPTH + 10 + _GC_DEPLOY_LIFESPAN
+
+# Blocks proposed past the horizon while the observer is paused, so the first
+# block it lacks is deleted with room to spare.
+_BLOCKS_PAST_HORIZON = 20
+
+# Unscaled budgets, via the timeouts fixture: for the source's GC to delete the
+# first block the observer lacks, and for the observer to report that a peer
+# answered a request with a pruned body.
+_GC_PASS_BUDGET = 60
+_PRUNED_RESPONSE_BUDGET = 120
+
+# How `show_block` reports a body the node's block-store GC has deleted.
+_PRUNED_BODY = "is below this node's prune floor"
+
 
 @pytest.fixture(scope="module")
 def deep_shard(provider, timeouts):
@@ -58,15 +84,24 @@ def deep_shard(provider, timeouts):
     shard.destroy()
 
 
-def test_readonly_catchup_parallelism_keeps_api_responsive(
-    deep_shard, timeouts, readonly_history_blocks
-) -> None:
-    """The observer reaches canonical state with its API answering and memory bounded."""
-    source = deep_shard.node("validator1")
-    history_blocks = readonly_history_blocks
-    baseline = source.last_finalized_block().blockInfo.blockNumber
+@pytest.fixture(scope="module")
+def gc_shard(provider, timeouts):
+    config = deterministic_history_shard_config(
+        global_cli_options={
+            "--max-parent-depth": str(_GC_MAX_PARENT_DEPTH),
+            "--deploy-lifespan": str(_GC_DEPLOY_LIFESPAN),
+            "--mergeable-channels-gc-interval": "2seconds",
+        }
+    )
+    shard = Shard.create(provider, config, timeouts)
+    yield shard
+    shard.destroy()
+
+
+def _propose_history(source, blocks: int, timeouts) -> list:
+    """Propose ``blocks`` blocks on ``source``, each carrying one deploy."""
     history = []
-    for index in range(history_blocks):
+    for index in range(blocks):
         valid_after = max(
             0,
             source.last_finalized_block().blockInfo.blockNumber - 1,
@@ -83,7 +118,29 @@ def test_readonly_catchup_parallelism_keeps_api_responsive(
                 timeout=timeouts.custom(120),
             )
         )
-    assert len(set(history)) == history_blocks
+    assert len(set(history)) == blocks
+    return history
+
+
+def _body_pruned(node, block_hash: str) -> bool:
+    """Whether ``node``'s block-store GC has deleted ``block_hash``'s body."""
+    try:
+        node.get_block(block_hash)
+    except Exception as err:
+        if _PRUNED_BODY in str(err):
+            return True
+        raise
+    return False
+
+
+def test_readonly_catchup_parallelism_keeps_api_responsive(
+    deep_shard, timeouts, readonly_history_blocks
+) -> None:
+    """The observer reaches canonical state with its API answering and memory bounded."""
+    source = deep_shard.node("validator1")
+    history_blocks = readonly_history_blocks
+    baseline = source.last_finalized_block().blockInfo.blockNumber
+    _propose_history(source, history_blocks, timeouts)
     wait_for_lfb_at_least(
         source,
         baseline + history_blocks,
@@ -182,3 +239,54 @@ def test_readonly_catchup_parallelism_keeps_api_responsive(
             {"term": "new x in { x!(1) }"},
             timeout=timeouts.custom(_QUERY_HTTP_BUDGET),
         )
+
+
+@pytest.mark.requires_node_capabilities("below-horizon-state-sync")
+def test_an_observer_left_behind_by_block_store_gc_syncs_state_again_without_a_restart(
+    gc_shard, timeouts
+) -> None:
+    """An observer paused past its peers' block-store GC horizon catches up in-process."""
+    source = gc_shard.node("validator1")
+    with gc_shard.add_observer() as observer:
+        wait_for_lfb_at_least(
+            observer,
+            source.last_finalized_block().blockInfo.blockNumber,
+            timeout=timeouts.node_startup,
+        )
+        syncs_before = observer.logs().count(marker("TransitionedToRunning"))
+
+        observer.pause()
+        try:
+            missed = _propose_history(source, _GC_HORIZON + _BLOCKS_PAST_HORIZON, timeouts)
+            poll_until(
+                lambda: True if _body_pruned(source, missed[0]) else None,
+                timeout=timeouts.custom(_GC_PASS_BUDGET),
+                description="the source's block-store GC deleting the first block the observer lacks",
+            )
+        finally:
+            observer.unpause()
+
+        _propose_history(source, 1, timeouts)
+        target = source.last_finalized_block().blockInfo
+
+        poll_until(
+            lambda: True if marker("BelowPruneHorizon") in observer.logs() else None,
+            timeout=timeouts.custom(_PRUNED_RESPONSE_BUDGET),
+            description="a peer answering the observer's block request with a pruned body",
+        )
+        wait_for_lfb_at_least(
+            observer,
+            target.blockNumber,
+            timeout=timeouts.node_startup,
+        )
+        wait_for_block_visible(
+            observer,
+            target.blockHash,
+            timeout=timeouts.deploy_inclusion * 3,
+        )
+
+        assert observer.logs().count(marker("TransitionedToRunning")) > syncs_before, (
+            "the observer caught up without syncing the finalized state again"
+        )
+        observer_view = observer.get_block(target.blockHash)
+        assert observer_view.blockInfo.postStateHash == target.postStateHash

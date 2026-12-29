@@ -76,6 +76,8 @@ _BOOTSTRAP_PRIVATE_KEY = "5f668a7ee96d944a4494cc947e4005e172d7ab3461ee5538f1f2a4
 # in a hidden folder. Repo-local makes inspection easy; .gitignore should
 # keep it out of commits.
 _DATA_DIR_BASENAME = ".subprocess-data"
+_SHARD_DIR_PREFIX = "shard"
+_SHARD_DIR = re.compile(rf"{_SHARD_DIR_PREFIX}(\d+)")
 
 # Sentinel arg used to identify framework-spawned processes during stale
 # discovery (every spawned `node run` command line contains this token via
@@ -497,7 +499,7 @@ class SubprocessProvider:
 
     def host_process_guardian_token(self) -> Optional[str]:
         """Subprocess nodes are host processes launched with a data dir under
-        ``<session_root>/<role>``. The trailing separator scopes the ``pgrep``
+        ``<session_root>``. The trailing separator scopes the ``pgrep``
         match to this session and avoids prefix collisions (mirrors
         ``cleanup_session``)."""
         return f"{self._session_root}{os.sep}"
@@ -522,8 +524,13 @@ class SubprocessProvider:
     def _data_dir_base(paths: ResourcePaths) -> Path:
         return Path(paths.integration_tests) / _DATA_DIR_BASENAME
 
-    def _node_name(self, role_key: str) -> str:
-        return f"rnode.test.{self._session_id}.{role_key}"
+    def _node_name(self, role_key: str, shard: Optional[int] = None) -> str:
+        if shard is None:
+            return f"rnode.test.{self._session_id}.{role_key}"
+        return f"rnode.test.{self._session_id}-s{shard}.{role_key}"
+
+    def _shard_root(self, shard: int) -> Path:
+        return self._session_root / f"{_SHARD_DIR_PREFIX}{shard}"
 
     def _bootstrap_url(self, boot_handle: SubprocessNodeHandle) -> str:
         # 127.0.0.1, not localhost — see grpc_host comment.
@@ -552,6 +559,7 @@ class SubprocessProvider:
         extra_env: Optional[dict] = None,
         cpus: Optional[AbstractSet[int]] = None,
         client_ports: Optional[PortMapping] = None,
+        shard: Optional[int] = None,
     ) -> SubprocessNodeHandle:
         """Spawn a node process. ``cli_args`` is the list of arguments AFTER
         ``run`` (i.e. flags like ``--data-dir``, ``--bootstrap``, etc.).
@@ -560,10 +568,12 @@ class SubprocessProvider:
         are the host CPUs the node runs on, restarts included.
         ``client_ports``, if set, is the block whose gRPC external and HTTP
         ports the node listens on instead of those in ``ports``: a deploy
-        queue serves those of ``ports``."""
-        data_dir = self._session_root / role_key
+        queue serves those of ``ports``. ``shard``, if set, places the node's
+        data and log under that shard's directory and names the node after it."""
+        root = self._session_root if shard is None else self._shard_root(shard)
+        data_dir = root / role_key
         data_dir.mkdir(parents=True, exist_ok=not first_use_enabled())
-        log_path = self._session_root / f"{role_key}.log"
+        log_path = root / f"{role_key}.log"
         listen = client_ports or ports
 
         cmd: List[str] = [
@@ -616,7 +626,7 @@ class SubprocessProvider:
         )
 
         return SubprocessNodeHandle(
-            name=self._node_name(role_key),
+            name=self._node_name(role_key, shard),
             ports=ports,
             role=role,
             data_dir=data_dir,
@@ -647,17 +657,18 @@ class SubprocessProvider:
         return binary
 
     def _spawn_deploy_queue(
-        self, slot: int, ports: PortMapping, node_client_ports: PortMapping
+        self, slot: int, ports: PortMapping, node_client_ports: PortMapping, shard: int
     ) -> SubprocessNodeHandle:
-        """Spawn the deploy queue in front of ``validator{slot}``.
+        """Spawn the deploy queue in front of ``validator{slot}`` of ``shard``.
 
         The queue listens on the validator's advertised client ports
         (``ports``) and reaches the node on ``node_client_ports``.
         """
         role_key = deploy_queue_key(slot)
-        data_dir = self._session_root / role_key
+        root = self._shard_root(shard)
+        data_dir = root / role_key
         data_dir.mkdir(parents=True, exist_ok=True)
-        log_path = self._session_root / f"{role_key}.log"
+        log_path = root / f"{role_key}.log"
         cmd = [
             str(self._deploy_queue_binary()),
             f"--node-grpc=http://127.0.0.1:{node_client_ports.grpc_ext}",
@@ -678,7 +689,7 @@ class SubprocessProvider:
         # A node handle only for its process control and log archive; the
         # queue never joins the shard's nodes, so its role is never read.
         return SubprocessNodeHandle(
-            name=self._node_name(role_key),
+            name=self._node_name(role_key, shard),
             ports=ports,
             role=NodeRole.VALIDATOR,
             data_dir=data_dir,
@@ -714,14 +725,14 @@ class SubprocessProvider:
         True (default), waits for each node to reach ``isReady`` via
         ``/api/status``.
         """
-        # Per-shard discriminator. session_id is worker-scoped so multiple
-        # shards on the same worker share node names (boot, validator1, ...);
-        # incrementing here gives each shard a unique slot in the log archive
-        # so destroy_shard's archival doesn't overwrite earlier shards' logs.
+        # session_id is worker-scoped, and a module can hold several shards at
+        # once, so each shard gets its own directory, node names and archive
+        # slot: a shard started beside a live one must not start on its data.
         self._shard_counter += 1
-        # Genesis files (bonds.txt + wallets.txt) — written to a temp dir
-        # under the session root so cleanup catches them.
-        tmp_genesis_dir = self._session_root / "genesis"
+        shard = self._shard_counter
+        # Genesis files (bonds.txt + wallets.txt) — written under the shard
+        # directory so cleanup catches them.
+        tmp_genesis_dir = self._shard_root(shard) / "genesis"
         tmp_genesis_dir.mkdir(parents=True, exist_ok=True)
         # Use the existing generate_genesis machinery; it writes into a
         # NamedTemporaryDirectory but registers nothing here (we own
@@ -763,6 +774,7 @@ class SubprocessProvider:
             cli_args=boot_cli,
             cert_subdir="bootstrap",
             cpus=config.per_node_cpus.get("boot"),
+            shard=shard,
         )
         handles.append(boot_handle)
 
@@ -806,11 +818,12 @@ class SubprocessProvider:
                 identity=identity,
                 cpus=config.per_node_cpus.get(role_key),
                 client_ports=node_client_ports,
+                shard=shard,
             )
             handles.append(validator)
             if node_client_ports is not None:
                 self._deploy_queues[validator.name] = (
-                    self._spawn_deploy_queue(slot, port_map[role_key], node_client_ports),
+                    self._spawn_deploy_queue(slot, port_map[role_key], node_client_ports, shard),
                     node_client_ports,
                 )
 
@@ -833,6 +846,7 @@ class SubprocessProvider:
                     cli_args=ro_cli,
                     cert_subdir=None,  # readonly auto-generates its own cert
                     cpus=config.per_node_cpus.get("readonly"),
+                    shard=shard,
                 )
             )
 
@@ -843,7 +857,7 @@ class SubprocessProvider:
         self._active_handles.extend(handles)
         # ── Wait for all to reach Running ──
         if wait_running:
-            archive_dir = self._archive_dir / f"shard{self._shard_counter}"
+            archive_dir = self._archive_dir / self._shard_root(shard).name
             queues = [
                 self._deploy_queues[h.name][0] for h in handles if h.name in self._deploy_queues
             ]
@@ -916,6 +930,23 @@ class SubprocessProvider:
                 handle.data_dir,
             )
 
+    def _shard_dir_of(self, handles: Sequence[SubprocessNodeHandle]) -> Path:
+        """The directory of the shard these nodes belong to. Joiners and
+        observers added later live in the session directory and do not
+        decide it."""
+        shard_dirs = {
+            h.data_dir.parent
+            for h in handles
+            if h.data_dir.parent.parent == self._session_root
+            and _SHARD_DIR.fullmatch(h.data_dir.parent.name)
+        }
+        if len(shard_dirs) != 1:
+            raise ValueError(
+                f"expected the nodes of exactly one shard; their shard directories are "
+                f"{sorted(str(d) for d in shard_dirs)}"
+            )
+        return shard_dirs.pop()
+
     def destroy_shard(self, handles: Sequence[SubprocessNodeHandle]) -> None:
         keep, self._keep_data_reason = self._keep_data_reason, None
         # Snapshot logs into the retired bucket before the handles are
@@ -951,7 +982,7 @@ class SubprocessProvider:
                 self._session_root,
             )
             return
-        archive_dir = self._archive_dir / f"shard{self._shard_counter}"
+        archive_dir = self._archive_dir / self._shard_dir_of(handles).name
         archive_handles(handles, archive_dir)
         for h in handles:
             try:
@@ -1539,10 +1570,11 @@ class SubprocessProvider:
     def adopt_session(self, session_id: str) -> List[SubprocessNodeHandle]:
         """Find and wrap nodes from a prior --keep-running session.
 
-        Walks ``<integration-tests>/.subprocess-data/<session_id>/`` for
-        per-role data dirs, looks up each running pid by scanning argv for
-        the data-dir path, and reconstructs handles. Returns canonical
-        order: bootstrap, validator1..N, readonly.
+        Walks the newest shard directory with a live node under
+        ``<integration-tests>/.subprocess-data/<session_id>/`` for per-role
+        data dirs, looks up each running pid by scanning argv for the
+        data-dir path, and reconstructs handles. Returns canonical order:
+        bootstrap, validator1..N, readonly.
         """
         session_dir = self._session_data_root(self._paths, session_id)
         if not session_dir.is_dir():
@@ -1550,17 +1582,42 @@ class SubprocessProvider:
                 f"No subprocess session data at {session_dir} for session_id={session_id!r}"
             )
 
-        # Each subdir corresponds to a role (boot, validator1, …, readonly).
+        # The kept shard is the newest shard directory with a live node. Each
+        # subdir of it corresponds to a role (boot, validator1, …, readonly).
         # Deploy queue dirs are not nodes: a validator behind a queue takes its
         # client ports from the queue.
-        role_dirs = sorted(
-            [
-                d
-                for d in session_dir.iterdir()
-                if d.is_dir() and d.name != "genesis" and not d.name.startswith(DEPLOY_QUEUE_PREFIX)
-            ],
-            key=lambda d: _role_sort_key(d.name),
+        shard_dirs = sorted(
+            (d for d in session_dir.iterdir() if d.is_dir() and _SHARD_DIR.fullmatch(d.name)),
+            key=lambda d: int(_SHARD_DIR.fullmatch(d.name).group(1)),
         )
+
+        def role_dirs_of(root: Path) -> List[Path]:
+            return sorted(
+                [
+                    d
+                    for d in root.iterdir()
+                    if d.is_dir()
+                    and d.name != "genesis"
+                    and not d.name.startswith(DEPLOY_QUEUE_PREFIX)
+                    and not _SHARD_DIR.fullmatch(d.name)
+                ],
+                key=lambda d: _role_sort_key(d.name),
+            )
+
+        kept = next(
+            (
+                d
+                for d in reversed(shard_dirs)
+                if any(_find_pid_for_data_dir(r) is not None for r in role_dirs_of(d))
+            ),
+            None,
+        )
+        if kept is None:
+            raise ValueError(
+                f"adopt_session: no shard of session_id={session_id!r} has a live node"
+            )
+        shard = int(_SHARD_DIR.fullmatch(kept.name).group(1))
+        role_dirs = role_dirs_of(kept)
 
         handles: List[SubprocessNodeHandle] = []
         for role_dir in role_dirs:
@@ -1585,10 +1642,10 @@ class SubprocessProvider:
                 continue
             slot = role_key[len("validator") :]
             if role_key.startswith("validator") and slot.isdigit():
-                ports = _with_queue_client_ports(ports, session_dir / deploy_queue_key(int(slot)))
-            log_path = session_dir / f"{role_key}.log"
+                ports = _with_queue_client_ports(ports, kept / deploy_queue_key(int(slot)))
+            log_path = kept / f"{role_key}.log"
             handle = _AdoptedHandle(
-                name=self._node_name(role_key),
+                name=self._node_name(role_key, shard),
                 ports=ports,
                 role=_role_from_role_key(role_key),
                 data_dir=role_dir,
@@ -1607,6 +1664,7 @@ class SubprocessProvider:
         # Take over session ownership.
         self._session_id = session_id
         self._session_root = session_dir
+        self._shard_counter = int(_SHARD_DIR.fullmatch(shard_dirs[-1].name).group(1))
         self._active_handles = list(handles)
         logger.info(
             "Adopted subprocess shard for session %s: %d nodes (%s)",

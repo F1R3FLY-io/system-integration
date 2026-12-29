@@ -109,6 +109,9 @@ SYNC_MARKERS: Dict[str, str] = {
     "FloorCacheDegraded": "Proceeding without the shipped floor cache",
     # Engine transitioned to Running — the restore pipeline completed.
     "TransitionedToRunning": "Making a transition to Running",
+    # A peer answered a block request with BlockPrunedResponse: the node has
+    # fallen past its peers' block-store GC horizon.
+    "BelowPruneHorizon": "Peer reports needed block is below its prune horizon",
     # Heartbeat proposer created a block. Fires for every heartbeat-created
     # block, whether or not it carried user deploys.
     "HeartbeatBlockCreated": "Heartbeat: Successfully created block",
