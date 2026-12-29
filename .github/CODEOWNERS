@@ -1,0 +1,15 @@
+/genesis/ @F1R3FLY-io/casper-architect
+/integration-tests/genesis/ @F1R3FLY-io/casper-architect
+/integration-tests/test/infra/genesis.py @F1R3FLY-io/casper-architect
+
+/integration-tests/test/infra/protocol.py @F1R3FLY-io/casper-architect
+/unit-tests/test_protocol_version.py @F1R3FLY-io/casper-architect
+
+/integration-tests/test/tests/protocol7/ @F1R3FLY-io/language-accounting @F1R3FLY-io/casper-architect
+/integration-tests/test/protocol-7-suite.txt @F1R3FLY-io/language-accounting @F1R3FLY-io/casper-architect
+
+/integration-tests/test/docs/test_protocol7_blocks.md @F1R3FLY-io/language-accounting @F1R3FLY-io/casper-architect
+/unit-tests/test_load_protocol7_reads.py @F1R3FLY-io/language-accounting @F1R3FLY-io/casper-architect
+
+/docs/consensus-configuration.md @F1R3FLY-io/language-accounting @F1R3FLY-io/casper-architect
+/.github/CODEOWNERS @F1R3FLY-io/language-accounting @F1R3FLY-io/casper-architect

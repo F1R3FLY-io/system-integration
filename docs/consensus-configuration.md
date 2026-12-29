@@ -208,6 +208,23 @@ node refuses to boot with a message about the recovery exemption opening on
 every tick. If you must set it explicitly, keep it above `check-interval`, and
 prefer raising both together or leaving it derived.
 
+## Protocol 7 test-shard compatibility
+
+Use this checklist for test shards that adopt the block field change in [node PR 1376](https://github.com/F1R3FLY-io/f1r3node-rust/pull/1376).
+The v6 engine implements Protocol 7. Record the protocol identifier separately from the engine name.
+Use the [Protocol 7 workflow](../.github/workflows/protocol-7.yml) with the [Protocol 7 suite](../integration-tests/test/protocol-7-suite.txt).
+Use the [shared suite](../integration-tests/test/full-suite.txt) for the Protocol 1 control.
+Record the reported protocol at startup. The test configuration can enable a pending protocol.
+
+1. Record the old genesis hash. Preserve the previous configuration and data separately.
+2. For a replacement shard, use an approved change to a genesis input. Verify that the genesis hash changes.
+3. Check the candidate image digest and expected new genesis on each validator. Stop on a mismatch.
+4. Verify an empty pre-state hash and a post-state hash equal to the attested root.
+5. Record peer validation results and the unchanged Protocol 1 control.
+6. Attach the suite revision, candidate commit, image digest, workflow run and attempt to the [inbox request](ToDos.md).
+
+A passing test does not authorize production activation. Record actual deployment separately from release publication.
+
 ## Related
 
 - `conf/rust.conf` — the docker shard's overrides of the node defaults
