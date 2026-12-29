@@ -200,7 +200,7 @@ class _BackgroundLoad:
         while not self._stop.is_set():
             node = self._producers[self._counter % len(self._producers)]
             try:
-                did = node.get_vault().transfer(
+                did = node.vault.transfer(
                     _BG_SRC_ADDR,
                     _BG_DST_ADDR,
                     _BG_TRANSFER_AMOUNT,
@@ -627,7 +627,7 @@ def _await_bonds_monotone(
 
 def _balance(ro, addr: str) -> int:
     """FS-backed (block_hash='') vault balance via the readonly node."""
-    return ro.get_vault().get_balance(addr)
+    return ro.vault.get_balance(addr)
 
 
 def _rewards(ro) -> Dict[str, int]:
@@ -864,7 +864,7 @@ def _advance_lfb_with_traffic(node, producers, n_blocks, timeouts) -> int:
         if cur >= target:
             return cur
         try:
-            producers[i % len(producers)].get_vault().transfer(
+            producers[i % len(producers)].vault.transfer(
                 _REWARD_SRC_ADDR,
                 _REWARD_DST_ADDR,
                 _BG_TRANSFER_AMOUNT,

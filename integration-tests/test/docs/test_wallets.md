@@ -17,7 +17,7 @@ All wallet operations use pyf1r3fly's `VaultAPI`:
 - `node.vault.transfer_ensure(from, to, amount, key)` -- deploy with auto-create recipient vault
 - `node.vault.read_transfer_result(deploy_id, block_hash)` -- read (success, reason) from deployId channel
 
-The `VaultAPI` constructor takes a `shard_id` parameter (default `'root'`). All deploy methods use `self.shard_id`. Use `node.get_vault(shard_id)` to construct a `VaultAPI` with an explicit shard_id.
+`VaultAPI` deploys sign for the shard that the node's client learns from the validator status.
 
 The local `_transfer_and_read_result` helper takes an optional `all_nodes` argument; when supplied, it asserts `assert_block_finalized_on_all_nodes` on the transfer block after waiting for finalization on the proposer. All four transfer tests pass `all_nodes=shared_shard.all_nodes` so a peer that rejected the transfer block at validation time fails the test instead of going unnoticed.
 
