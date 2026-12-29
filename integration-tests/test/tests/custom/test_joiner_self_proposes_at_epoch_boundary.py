@@ -286,7 +286,7 @@ def test_joiner_self_proposes_at_epoch_boundary(provider, timeouts) -> None:
             f"Bond block expected at #4 (epoch boundary), got #{b4_info.blockNumber}"
         )
         assert b4_info.blockNumber % _EPOCH_LENGTH == 0
-        # closeBlock at #4 activates V4, but the BOUNDARY block itself may
+        # closeBlock at #4 picks V4 for the epoch from #8, but the BOUNDARY block itself may
         # validly expose either side of the transition: its header can carry
         # the pre-activation weights (bonds_3) or the post-activation set
         # (bonds_4) depending on when the epoch transition is applied
@@ -332,10 +332,10 @@ def test_joiner_self_proposes_at_epoch_boundary(provider, timeouts) -> None:
         # Each round releases V1/V2/V3 proposals after all deployments finish,
         # then checks the LFB. A barrier cannot force a DAG shape, so require
         # at least one observed sibling pair before accepting success. The loop
-        # runs until the LFB crosses the epoch boundary at 8 — V4's bond
-        # (made during epoch 1) surfaces in block headers at #8, so
-        # stopping earlier would leave the bonds guard reading the
-        # pre-boundary header forever. The round count bounds progress and
+        # runs until the LFB reaches #12 — V4, picked at #4, is active from
+        # #8 and surfaces in a block's bonds once that block's floor passes
+        # #8, so stopping earlier would leave the bonds guard reading a
+        # pre-activation header forever. The round count bounds progress and
         # the scaled per-round deadline bounds stalled RPCs.
         producers = [v1, v2, v3]
         identities = [VALIDATOR1_ID, VALIDATOR2_ID, VALIDATOR3_ID]
@@ -349,7 +349,7 @@ def test_joiner_self_proposes_at_epoch_boundary(provider, timeouts) -> None:
                     wait_for_block_visible(n, block, t)
             saw_siblings |= _has_sibling_proposals([_expect(v1, b) for b in round_blocks])
             lfb_n = v1.last_finalized_block().blockInfo.blockNumber
-            if lfb_n >= 8 and saw_siblings:
+            if lfb_n >= 12 and saw_siblings:
                 logging.info(
                     "Round %d advanced LFB to #%d; handing off to V4",
                     round_idx,
@@ -358,7 +358,7 @@ def test_joiner_self_proposes_at_epoch_boundary(provider, timeouts) -> None:
                 break
         else:
             pytest.fail(
-                f"Advance phase did not establish both LFB >= 8 and sibling "
+                f"Advance phase did not establish both LFB >= 12 and sibling "
                 f"proposals within {_MAX_ADVANCE_ROUNDS} rounds: "
                 f"LFB=#{v1.last_finalized_block().blockInfo.blockNumber}, "
                 f"sibling proposals observed={saw_siblings}."
@@ -371,10 +371,10 @@ def test_joiner_self_proposes_at_epoch_boundary(provider, timeouts) -> None:
         wait_for_block_visible(joiner, v1_lfb_hash, t)
 
         # Guard: V4 must be visible in the LFB's bonds before its propose.
-        # A bond made during epoch 1 surfaces in block headers at the next
-        # epoch boundary (#8); the round loop above only exits with the
-        # LFB at >= 8, so the finalized header is post-boundary and this
-        # holds deterministically — no header-lag window to wait out.
+        # V4, picked at #4, is active from #8; the round loop above only
+        # exits with the LFB at >= 12, so the finalized header is
+        # post-activation and this holds deterministically — no header-lag
+        # window to wait out.
         v1_lfb_info = v1.last_finalized_block().blockInfo
         lfb_bonds = _bonds_set(_expect(v1, v1_lfb_info.blockHash))
         # Explicit raise, not ``assert``: this gate must stay live under

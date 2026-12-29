@@ -123,8 +123,9 @@ def test_active_validator_cap(cap_shard, timeouts) -> None:
         interval=timeouts.poll_interval,
         description="all 5 validators in allBonds",
     )
-    # Cross an epoch boundary so pickActiveValidators runs on the 5-bonded set.
-    _advance_lfb(v1, _EPOCH_LENGTH + 1, timeouts)
+    # Cross two epoch boundaries: the first picks the committee from the
+    # 5-bonded set, the second makes it active.
+    _advance_lfb(v1, 2 * _EPOCH_LENGTH + 1, timeouts)
 
     bonded = ro.pos.get_bonds()
     active = _active_set(ro)

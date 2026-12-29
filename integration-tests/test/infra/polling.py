@@ -454,7 +454,6 @@ def deploy_and_read(
     substitutions: Optional[Dict[str, str]] = None,
     phlo_limit: int = 100_000,
     phlo_price: int = 1,
-    shard_id: str = "root",
 ) -> tuple:
     """Deploy code (or .rho file), wait for finalization, read deployId data.
 
@@ -471,7 +470,6 @@ def deploy_and_read(
         substitutions: String replacements to apply to the code.
         phlo_limit: Maximum phlo to spend.
         phlo_price: Phlo price per unit.
-        shard_id: Target shard identifier.
 
     Returns:
         Tuple of (par_list, block_hash, block_number) where par_list is
@@ -508,7 +506,6 @@ def deploy_and_read(
             finalization_timeout=finalization_timeout,
             phlo_limit=phlo_limit,
             phlo_price=phlo_price,
-            shard_id=shard_id,
         )
     except EmptyParListError:
         raise
@@ -526,7 +523,6 @@ def deploy_with_fallback(
     phlo_limit: int = 100_000,
     phlo_price: int = 1,
     valid_after_block_no: int = None,
-    shard_id: str = "root",
     rho_file: str = None,
 ):
     """Submit a deploy, falling back to other validators if inclusion times out.
@@ -559,7 +555,6 @@ def deploy_with_fallback(
         phlo_limit=phlo_limit,
         phlo_price=phlo_price,
         valid_after_block_no=valid_after_block_no,
-        shard_id=shard_id,
     )
 
 

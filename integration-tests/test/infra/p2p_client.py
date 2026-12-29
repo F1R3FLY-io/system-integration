@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import os
 import socket
+import sys
 import threading
 import time
 from concurrent import futures
@@ -20,6 +21,7 @@ from typing import Callable, Dict, Generator, Iterator, List, Tuple
 
 import grpc
 import lz4.block
+import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -396,19 +398,32 @@ def p2p_protocol_client(
         client.stop()
 
 
+def require_p2p_reply_path(provider) -> None:
+    """Skip the test where nodes cannot dial a ``NodeClient`` back: Docker
+    containers reach the test process only with native Linux networking."""
+    from .providers.docker import DockerProvider
+
+    if isinstance(provider, DockerProvider) and sys.platform != "linux":
+        pytest.skip("Docker containers reach the test process only with native Linux networking")
+
+
 def generate_block_hash() -> bytes:
     """A fixed digest no valid block carries, for tampering a block's hash."""
     return hashlib.blake2b(b"evil", digest_size=32).digest()
 
 
-def slash_evidence(block: BlockMessage) -> List[Tuple[bytes, bytes]]:
-    """The hashes of the two blocks each slash in ``block`` proves were signed
-    at one sequence number, in the order the slash carries them."""
+def slash_evidence(block: BlockMessage) -> List[Tuple[bytes, ...]]:
+    """For each slash in ``block``: the hashes of the two blocks it proves
+    were signed at one sequence number, in the order the slash carries them,
+    or the hash of the one block whose recovery commitment it proves false."""
+
+    def hashes(slash) -> Tuple[bytes, ...]:
+        if slash.HasField("lie"):
+            return (crypto.commitment_hash(slash.lie.block.block),)
+        return (crypto.commitment_hash(slash.first), crypto.commitment_hash(slash.second))
+
     return [
-        (
-            crypto.commitment_hash(deploy.systemDeploy.slashSystemDeploy.first),
-            crypto.commitment_hash(deploy.systemDeploy.slashSystemDeploy.second),
-        )
+        hashes(deploy.systemDeploy.slashSystemDeploy)
         for deploy in block.body.systemDeploys
         if deploy.systemDeploy.WhichOneof("systemDeploy") == "slashSystemDeploy"
     ]

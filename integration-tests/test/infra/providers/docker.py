@@ -17,7 +17,12 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from ..cleanup import DockerCleanupRegistry, session_patterns
-from ..compose import NODE_LOG_SINK_ARGS, generate_compose
+from ..compose import (
+    NODE_LOG_SINK_ARGS,
+    SIGNING_RECORD_DIR,
+    SIGNING_RECORD_PATH,
+    generate_compose,
+)
 from ..config import NodeConfig, ResourcePaths, ShardConfig, resolve_node_image
 from ..first_use import confirm_fresh_validators, first_use_enabled, register_fresh_shard
 from ..genesis import generate_genesis
@@ -36,6 +41,7 @@ from .base import (
     RetiredLogSnapshot,
     archive_handles,
     archive_root_for,
+    genesis_pin_env,
     wait_for_deploy_queues,
     wait_for_handles_or_archive,
 )
@@ -44,6 +50,8 @@ logger = logging.getLogger(__name__)
 
 # Bootstrap private key — same across all shards (matches shipped certs)
 _BOOTSTRAP_PRIVATE_KEY = "5f668a7ee96d944a4494cc947e4005e172d7ab3461ee5538f1f2a45a835e9657"
+
+_NODE_DATA_DIR = "/var/lib/rnode"
 
 # rnode hardcodes 40400-40405 for its listen sockets (transport / ext gRPC /
 # int gRPC / HTTP / discovery / admin). The Linux default ephemeral range
@@ -190,6 +198,12 @@ def _docker(*args: str, check: bool = False, timeout: int = 120) -> subprocess.C
         check=check,
         timeout=timeout,
     )
+
+
+def _signing_volume_for(data_volume: str) -> str:
+    """The signing-record volume paired with the node whose data volume is
+    ``data_volume``: kept apart so that removing the data volume leaves it."""
+    return f"{data_volume.removesuffix('-data')}-signing"
 
 
 def _compose(
@@ -783,6 +797,50 @@ class DockerNodeHandle:
         # the same volume (e.g. token-config drift) rely on this.
         _docker("stop", "-t", "30", self._name)
 
+    def start(self) -> None:
+        _docker("start", self._name, check=True)
+
+    def _volume_at(self, destination: str) -> str:
+        """The named volume mounted at ``destination`` in this container."""
+        result = _docker(
+            "inspect",
+            "-f",
+            f'{{{{range .Mounts}}}}{{{{if eq .Destination "{destination}"}}}}'
+            f"{{{{.Name}}}}{{{{end}}}}{{{{end}}}}",
+            self._name,
+            check=True,
+        )
+        volume = result.stdout.strip()
+        if not volume:
+            raise RuntimeError(f"{self._name} mounts no named volume at {destination}")
+        return volume
+
+    def wipe(self, keep_signing_record: bool) -> None:
+        """Empty a stopped node's data volume, and its signing-record volume
+        unless kept. Only the named volumes are mounted, so the conf, genesis
+        and certificate files bound into the data directory stay."""
+        state = _docker("inspect", "-f", "{{.State.Running}}", self._name, check=True)
+        if state.stdout.strip() != "false":
+            raise RuntimeError(f"{self._name} must be stopped before its data is wiped")
+        destinations = [_NODE_DATA_DIR] + ([] if keep_signing_record else [SIGNING_RECORD_DIR])
+        for destination in destinations:
+            _docker(
+                "run",
+                "--rm",
+                "--user",
+                "root",
+                "-v",
+                f"{self._volume_at(destination)}:/wiped",
+                "--entrypoint",
+                "find",
+                resolve_node_image(),
+                "/wiped",
+                "-mindepth",
+                "1",
+                "-delete",
+                check=True,
+            )
+
     def remove(self) -> None:
         _docker("rm", "-f", self._name)
 
@@ -1247,6 +1305,49 @@ class DockerProvider:
 
     # ── Standalone lifecycle ────────────────────────────────────────
 
+    def _create_signing_volume(self, data_volume: str) -> None:
+        """Create and register the signing-record volume of a new node with a
+        validator key; recreating the node reuses it."""
+        signing_volume = _signing_volume_for(data_volume)
+        _docker("volume", "create", signing_volume, check=False)
+        self._registry.register_volume(signing_volume)
+
+    @staticmethod
+    def _copy_signing_record(source: "DockerNodeHandle", data_volume: str, image: str) -> None:
+        """Copy ``source``'s signing record into the signing-record volume of
+        the node whose data volume is ``data_volume``. ``source``'s volumes are
+        mounted from its container, however the shard named them. ``source``
+        must sign nothing while the copy is made."""
+        result = _docker(
+            "run",
+            "--rm",
+            "--user",
+            "root",
+            "--volumes-from",
+            f"{source.name}:ro",
+            "-v",
+            f"{_signing_volume_for(data_volume)}:/to",
+            "--entrypoint",
+            "cp",
+            image,
+            SIGNING_RECORD_PATH,
+            "/to/record",
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"copying {source.name}'s signing record failed: {result.stderr}")
+
+    @staticmethod
+    def _signing_record_args(data_volume: Optional[str]) -> List[str]:
+        """``docker run`` arguments mounting a node's signing-record volume:
+        the one paired with its named data volume, or an anonymous one beside
+        an anonymous data volume."""
+        mount = (
+            f"{_signing_volume_for(data_volume)}:{SIGNING_RECORD_DIR}"
+            if data_volume
+            else SIGNING_RECORD_DIR
+        )
+        return ["-v", mount, "-e", f"SIGNING_RECORD_PATH={SIGNING_RECORD_PATH}"]
+
     def create_standalone(
         self,
         config: NodeConfig,
@@ -1290,6 +1391,7 @@ class DockerProvider:
             volume_name = f"test-{self._session_id}-standalone{suffix}-data"
         _docker("volume", "create", volume_name, check=False)
         self._registry.register_volume(volume_name)
+        self._create_signing_volume(volume_name)
         volume_arg = f"{volume_name}:/var/lib/rnode"
 
         # Config file selection
@@ -1318,6 +1420,7 @@ class DockerProvider:
             container_name,
             "-v",
             volume_arg,
+            *self._signing_record_args(volume_name),
             "-v",
             f"{conf_path}:/var/lib/rnode/rnode.conf:ro",
             "-v",
@@ -1450,6 +1553,7 @@ class DockerProvider:
             container_name,
             "-v",
             volume_arg,
+            *self._signing_record_args(volume_name),
             "-v",
             f"{self._paths.standalone_conf}:/var/lib/rnode/rnode.conf:ro",
             "-v",
@@ -1539,7 +1643,7 @@ class DockerProvider:
             handle.remove()
             suffix = handle.name.split("standalone")[-1] if "standalone" in handle.name else ""
             vol = f"test-{self._session_id}-standalone{suffix}-data"
-            _docker("volume", "rm", "-f", vol)
+            _docker("volume", "rm", "-f", vol, _signing_volume_for(vol))
             _docker("network", "rm", handle.network_name)
         finally:
             self._ports.release(handle.ports)
@@ -1552,6 +1656,7 @@ class DockerProvider:
         node_config: NodeConfig,
         bootstrap_handle: DockerNodeHandle,
         wait_running: bool = True,
+        signing_record_of: Optional[DockerNodeHandle] = None,
     ) -> DockerNodeHandle:
         """Add a joiner or observer node to an existing shard.
 
@@ -1563,6 +1668,8 @@ class DockerProvider:
             wait_running: If True (default), wait for the node to reach
                 Running state. Set False for tests expecting startup failure
                 (e.g. token metadata mismatch).
+            signing_record_of: A node whose signing record the joiner starts
+                from, as a copy.
         """
         role = node_config.role
         if role == NodeRole.JOINER:
@@ -1628,6 +1735,12 @@ class DockerProvider:
             node_name,
             "-v",
             f"{volume_name}:/var/lib/rnode",
+            *(self._signing_record_args(volume_name) if identity else []),
+            *(
+                arg
+                for name, value in genesis_pin_env(bootstrap_handle).items()
+                for arg in ("-e", f"{name}={value}")
+            ),
             "-v",
             f"{self._paths.rust_conf}:/var/lib/rnode/rnode.conf:ro",
             "-p",
@@ -1654,6 +1767,10 @@ class DockerProvider:
             raise RuntimeError("First-use requires a fresh joiner volume")
         _docker("volume", "create", volume_name)
         self._registry.register_volume(volume_name)
+        if identity:
+            self._create_signing_volume(volume_name)
+            if signing_record_of is not None:
+                self._copy_signing_record(signing_record_of, volume_name, image)
 
         _ensure_no_container(node_name)
         _ensure_network(shard_network)
