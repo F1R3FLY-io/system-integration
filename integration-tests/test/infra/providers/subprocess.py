@@ -333,13 +333,10 @@ class SubprocessNodeHandle:
         self.start()
 
     def start(self) -> None:
-        """Spawn a stopped node again with the same args/env, appending to its
-        log, once every port it listens on is free again: a port its previous
-        process served can stay in TIME_WAIT, which the node's bind refuses."""
+        """Respawn with the same args/env and append to the log once all listeners can bind."""
         if self.is_running():
             raise RuntimeError(f"{self._name} is running")
-        for port in self._listen_ports():
-            PortAllocator.wait_for_port_free(port)
+        PortAllocator.wait_for_restart_ports(self._name, self._listen_ports())
         self._log_fh = open(self._log_path, "a")
         self._proc = subprocess.Popen(
             self._spawn_args,
