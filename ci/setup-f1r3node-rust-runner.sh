@@ -22,7 +22,7 @@
 set -euo pipefail
 
 # -- Defaults -----------------------------------------------------
-RUNNER_VERSION="2.322.0"
+RUNNER_VERSION="2.338.2"
 RUNNER_USER="runner"
 RUNNER_HOME="/opt/actions-runner"
 RUNNER_WORK="_work"
@@ -265,13 +265,18 @@ echo "--- Setting up Docker cleanup cron ---"
 CRON_SCRIPT="/usr/local/bin/ci-cleanup.sh"
 cat <<CRONEOF | sudo tee "$CRON_SCRIPT" > /dev/null
 #!/usr/bin/env bash
-# Prune stopped containers, unused images/volumes/networks, and build cache.
-# Keeps recently pulled images to avoid re-downloading between CI runs.
+# Prune what CI leaves behind. Each image build re-tags the image it loads, so
+# the previous one is dangling and goes. Tagged images stay: a job loads its
+# image and saves it minutes later, and an age filter does not protect it,
+# because under the containerd store "until" does not measure when the image was
+# loaded. Every unused volume goes, including the state volume of a buildx
+# builder whose job died before removing it (docker volume prune takes no until
+# filter, and keeps named volumes without -a).
 docker container prune -f --filter "until=1h"
-docker image prune -af --filter "until=24h"
-docker volume prune -f --filter "until=24h"
+docker image prune -f
+docker volume prune -af
 docker network prune -f --filter "until=1h"
-docker builder prune -f
+docker builder prune -af
 
 # Remove stale runner binary versions (auto-update leaves old copies behind).
 # Keep the current version symlinked from bin/ and externals/.
@@ -285,8 +290,8 @@ done
 CRONEOF
 sudo chmod +x "$CRON_SCRIPT"
 
-# Run cleanup daily at 03:00 UTC
-{ sudo crontab -l 2>/dev/null || true; } | { grep -v 'ci-cleanup\|docker-ci-cleanup' || true; } | { cat; echo "0 3 * * * $CRON_SCRIPT >> /var/log/ci-cleanup.log 2>&1"; } | sudo crontab -
+# Run cleanup hourly: a day of image builds fills the disk faster than a nightly run clears it
+{ sudo crontab -l 2>/dev/null || true; } | { grep -v 'ci-cleanup\|docker-ci-cleanup' || true; } | { cat; echo "0 * * * * $CRON_SCRIPT >> /var/log/ci-cleanup.log 2>&1"; } | sudo crontab -
 
 echo ""
 echo "=== Setup Complete ==="
