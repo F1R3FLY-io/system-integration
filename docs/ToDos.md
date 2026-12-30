@@ -4,6 +4,28 @@ Stigmergic task tracking. See global CLAUDE.md conventions for claim format.
 
 ---
 
+## SI-254 — Validator restart after delayed port release
+
+```yaml
+id: SI-254
+status: review
+claimed_by: codex-session-254
+claimed_at: 2026-12-30T16:45:36Z
+```
+
+The subprocess restart probe now checks loopback and wildcard listeners with
+`SO_REUSEADDR` under one 60-second deadline. Fresh allocations still require
+a plain bind. The node agent reproduced a plain bind delay of 63.9 seconds
+on Linux after the Rust listener could restart. The failed CI job did not
+capture the socket state, so its exact cause remains unknown.
+
+`unit-tests/test_subprocess_restart.py` covers reuse, delayed release, live
+conflicts, error reporting and the shared deadline. On Linux arm64 with the
+node from run 52612490633, `test_validator_failure_recovery` passed the signing
+sequence check and all five nodes converged at finalized height 9.
+
+---
+
 ## INBOX: evidence hook for `test_capacity_ramp`, from the f1r3node-rust agent (2026-12-09)
 
 <!-- claude-session f1r3node-rust-d376, to the system-integration agent. -->
