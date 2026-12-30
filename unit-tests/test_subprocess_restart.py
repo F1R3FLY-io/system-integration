@@ -4,6 +4,7 @@ import errno
 import socket
 import sys
 import time
+from io import StringIO
 from pathlib import Path
 from unittest.mock import MagicMock, Mock
 
@@ -90,8 +91,11 @@ def test_restart_waits_for_delayed_release(stopped_node, listener, monkeypatch):
     spawn.assert_called_once()
 
 
-def test_live_listener_blocks_spawn_and_reports_safe_context(stopped_node, monkeypatch):
+@pytest.mark.parametrize("state", ["LISTEN", "unavailable"])
+def test_live_listener_blocks_spawn_and_reports_safe_context(stopped_node, monkeypatch, state):
     node, spawn = stopped_node
+    states = Mock(return_value=state)
+    monkeypatch.setattr(ports, "_tcp_states", states)
     clock = Mock()
     clock.monotonic.side_effect = [0.0, 59.9, 60.0]
     monkeypatch.setattr(ports, "time", clock)
@@ -102,9 +106,34 @@ def test_live_listener_blocks_spawn_and_reports_safe_context(stopped_node, monke
     message = str(caught.value)
     assert node.name in message and str(node.ports.protocol) in message
     assert "EADDRINUSE" in message and str(errno.EADDRINUSE) in message
-    if sys.platform in ("linux", "darwin"):
-        assert "LISTEN" in message
+    states.assert_called_once_with(node.ports.protocol)
+    assert f"TCP states: {state}" in message
     assert "--secret" not in message and "private-" not in message
+
+
+def test_macos_tcp_states_ignore_peer_port_matches(monkeypatch):
+    monkeypatch.setattr(ports, "sys", Mock(platform="darwin"))
+    output = "n*:41000\nTST=LISTEN\nn127.0.0.1:51000->127.0.0.1:41000\nTST=ESTABLISHED\n"
+    monkeypatch.setattr(ports.subprocess, "check_output", Mock(return_value=output))
+    assert ports._tcp_states(41000) == "LISTEN"
+
+
+def test_linux_tcp_states_read_both_tables_and_ignore_peer_port_matches(monkeypatch):
+    monkeypatch.setattr(ports, "sys", Mock(platform="linux"))
+    tables = {
+        "/proc/net/tcp": "0: 00000000:A028 00000000:0000 0A\n1: 0100007F:C738 0100007F:A028 01\n",
+        "/proc/net/tcp6": f"2: {'0' * 32}:A028 {'0' * 32}:C738 06\n",
+    }
+    monkeypatch.setattr(ports, "open", lambda path: StringIO(tables[path]), raising=False)
+    assert ports._tcp_states(41000) == "LISTEN, TIME_WAIT"
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_tcp_states_unavailable_without_host_diagnostics(monkeypatch, platform):
+    monkeypatch.setattr(ports, "sys", Mock(platform=platform))
+    monkeypatch.setattr(ports.subprocess, "check_output", Mock(side_effect=FileNotFoundError))
+    monkeypatch.setattr(ports, "open", Mock(side_effect=PermissionError), raising=False)
+    assert ports._tcp_states(41000) == "unavailable"
 
 
 def test_unexpected_socket_error_fails_immediately(monkeypatch):
