@@ -1,7 +1,6 @@
 # Queue requests come from the checkbox or @Mergifyio queue, never automatically.
 # Test each PR on its own branch after updating it with the current base.
 merge_queue:
-  mode: serial
   max_parallel_checks: 1
   queue_controls_comment: true
   status_comments: all
