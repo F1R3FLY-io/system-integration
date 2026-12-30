@@ -11,8 +11,11 @@ actually bindable before returning it.
 
 from __future__ import annotations
 
+import errno
 import logging
 import socket
+import subprocess
+import sys
 import threading
 import time
 from typing import List
@@ -25,6 +28,57 @@ _BASE = 41000
 _CEILING = 49000
 _BLOCK_SIZE = 6
 _WORKER_RANGE = 500  # ports per xdist worker (83 nodes max per worker)
+
+
+def _tcp_states(port: int) -> str:
+    """Best-effort local TCP states only. Never include process details or peers."""
+    states = set()
+    if sys.platform == "darwin":
+        try:
+            output = subprocess.check_output(
+                ["lsof", "-nP", f"-iTCP:{port}", "-FnT"],
+                text=True,
+                timeout=1,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return "unavailable"
+        # lsof also matches peer ports. Only keep state fields for local matches.
+        local = False
+        for line in output.splitlines():
+            if line.startswith("n"):
+                local = line.partition("->")[0].endswith(f":{port}")
+            elif local and line.startswith("TST="):
+                states.add(line[4:])
+    else:
+        # Linux /proc/net/tcp{,6} uses hexadecimal local ports and TCP state codes.
+        names = {
+            "01": "ESTABLISHED",
+            "02": "SYN_SENT",
+            "03": "SYN_RECV",
+            "04": "FIN_WAIT1",
+            "05": "FIN_WAIT2",
+            "06": "TIME_WAIT",
+            "07": "CLOSE",
+            "08": "CLOSE_WAIT",
+            "09": "LAST_ACK",
+            "0A": "LISTEN",
+            "0B": "CLOSING",
+        }
+        available = False
+        for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                with open(path) as table:
+                    for line in table:
+                        fields = line.split()
+                        if len(fields) >= 4 and fields[1].endswith(f":{port:04X}"):
+                            states.add(names.get(fields[3], "unknown"))
+                    available = True
+            except OSError:
+                continue
+        if not available:
+            return "unavailable"
+    return ", ".join(sorted(states)) or "none observed"
 
 
 class PortAllocator:
@@ -127,15 +181,10 @@ class PortAllocator:
 
     @staticmethod
     def _is_port_free(port: int) -> bool:
-        """Check if a port is bindable (not in TIME_WAIT or in use).
+        """Require a plain bind for fresh allocations shared across providers.
 
-        Deliberately does NOT set ``SO_REUSEADDR``: we want to know if a
-        plain ``bind()`` will succeed — which is what rnode's gRPC
-        server and Docker's host-port publishing both use. With
-        ``SO_REUSEADDR`` the probe accepts ports in TIME_WAIT that the
-        actual consumer would reject, letting the allocator hand out a
-        port that then fails at the next layer with ``Address already
-        in use``.
+        Docker host-port publishing can reject ports in TIME_WAIT even
+        when a subprocess listener can reuse them.
         """
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -145,14 +194,32 @@ class PortAllocator:
             return False
 
     @staticmethod
-    def wait_for_port_free(port: int, timeout: float = 60.0) -> None:
-        """Block until ``port`` is no longer in TIME_WAIT."""
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if PortAllocator._is_port_free(port):
+    def wait_for_restart_ports(node: str, ports: List[int], timeout: float = 60.0) -> None:
+        """Check all subprocess listeners in one pass under a single deadline."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                for port in ports:
+                    # Rust checks loopback at startup and serves on the wildcard
+                    # address. On macOS a wildcard bind alone can miss a live
+                    # loopback listener. Match the Unix reuse setting of Tokio.
+                    for host in ("127.0.0.1", "0.0.0.0"):
+                        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                            probe.bind((host, port))
+                            probe.listen(1)
                 return
-            time.sleep(0.5)
-        raise TimeoutError(f"Port {port} still in use after {timeout}s")
+            except OSError as exc:
+                code = errno.errorcode.get(exc.errno, "unknown")
+                detail = f"{node} restart on {host}:{port} failed ({code}): {exc}"
+                if exc.errno != errno.EADDRINUSE:
+                    raise OSError(exc.errno, detail) from exc
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"{detail} after {timeout}s. TCP states: {_tcp_states(port)}"
+                    ) from exc
+                time.sleep(min(0.5, remaining))
 
     @staticmethod
     def wait_for_port_listening(host: str, port: int, timeout: float = 120.0) -> None:
