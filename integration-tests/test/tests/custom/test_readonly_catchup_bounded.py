@@ -17,7 +17,7 @@ import time
 import pytest
 import requests
 
-from ...infra.config import deterministic_history_shard_config
+from ...infra.config import deterministic_history_shard_config, minimum_quarantine
 from ...infra.keys import VALIDATOR1_ID
 from ...infra.log_events import marker
 from ...infra.polling import (
@@ -57,11 +57,13 @@ _MIN_RESPONSIVE_SHARE = 0.95
 _MIN_PROBES = 5
 
 # Retention parameters of the GC shard. Block-store GC deletes bodies more than
-# `max-parent-depth + mergeable-channels-gc-depth-buffer + deploy-lifespan` below
-# its anchor; the depth buffer keeps the node default of 10.
+# the retention window (`max-parent-depth + max(deploy-lifespan, epoch-length)`)
+# plus `mergeable-channels-gc-depth-buffer` below its anchor; the depth buffer
+# keeps the node default of 10.
 _GC_MAX_PARENT_DEPTH = 10
 _GC_DEPLOY_LIFESPAN = 20
-_GC_HORIZON = _GC_MAX_PARENT_DEPTH + 10 + _GC_DEPLOY_LIFESPAN
+_GC_EPOCH_LENGTH = 20
+_GC_HORIZON = _GC_MAX_PARENT_DEPTH + max(_GC_DEPLOY_LIFESPAN, _GC_EPOCH_LENGTH) + 10
 
 # Blocks proposed past the horizon while the observer is paused, so the first
 # block it lacks is deleted with room to spare.
@@ -90,6 +92,8 @@ def gc_shard(provider, timeouts):
         global_cli_options={
             "--max-parent-depth": str(_GC_MAX_PARENT_DEPTH),
             "--deploy-lifespan": str(_GC_DEPLOY_LIFESPAN),
+            "--epoch-length": str(_GC_EPOCH_LENGTH),
+            "--quarantine-length": str(minimum_quarantine(_GC_EPOCH_LENGTH, _GC_DEPLOY_LIFESPAN)),
             "--mergeable-channels-gc-interval": "2seconds",
         }
     )

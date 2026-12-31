@@ -1066,10 +1066,10 @@ def _skipped_parents(attack: _Attack) -> None:
     verdict = (
         "InvalidParents"
         if justified.seqNum > grandparent.seqNum
-        else "InvalidRejectedDeploy|InvalidTransaction"
+        else "InvalidFloor|InvalidRejectedDeploy|InvalidTransaction"
     )
     attack.offence(
-        "parents skipping the fork-choice winner",
+        "parents that do not derive its committed floor or state",
         block,
         VALIDATOR2_ID,
         lambda h: _recorded(h, verdict),
