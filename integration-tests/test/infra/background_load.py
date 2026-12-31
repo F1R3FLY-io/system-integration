@@ -60,7 +60,7 @@ def vault_transfers(
     source = key.get_public_key().get_vault_address()
 
     def submit(node, index: int) -> str:
-        return node.get_vault().transfer(
+        return node.vault.transfer(
             source, destination, amount, key, phlo_price=1, phlo_limit=phlo_limit
         )
 

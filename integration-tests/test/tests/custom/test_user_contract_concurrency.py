@@ -374,8 +374,8 @@ def test_independent_channels_merge_in_parallel(user_shard, timeouts):
     bg = _background_load(producers)
     bg_src0 = bg_dst0 = 0
     if _BG_LOAD_ENABLED:
-        bg_src0 = ro.get_vault().get_balance(_BG_SRC_ADDR)
-        bg_dst0 = ro.get_vault().get_balance(_BG_DST_ADDR)
+        bg_src0 = ro.vault.get_balance(_BG_SRC_ADDR)
+        bg_dst0 = ro.vault.get_balance(_BG_DST_ADDR)
         bg.start()
     try:
         expected = {"validator1": 11, "validator2": 22, "validator3": 33}
@@ -423,8 +423,8 @@ def test_single_cell_map_concurrent_adds_all_resolve(user_shard, timeouts):
     bg = _background_load(producers)
     bg_src0 = bg_dst0 = 0
     if _BG_LOAD_ENABLED:
-        bg_src0 = ro.get_vault().get_balance(_BG_SRC_ADDR)
-        bg_dst0 = ro.get_vault().get_balance(_BG_DST_ADDR)
+        bg_src0 = ro.vault.get_balance(_BG_SRC_ADDR)
+        bg_dst0 = ro.vault.get_balance(_BG_DST_ADDR)
         bg.start()
     try:
         _finalize_setup(shard, '@"ucc_map_cell"!({})', timeouts)
@@ -518,8 +518,8 @@ def test_same_key_conflict_resolves_to_single_value(user_shard, timeouts):
     bg = _background_load(producers)
     bg_src0 = bg_dst0 = 0
     if _BG_LOAD_ENABLED:
-        bg_src0 = ro.get_vault().get_balance(_BG_SRC_ADDR)
-        bg_dst0 = ro.get_vault().get_balance(_BG_DST_ADDR)
+        bg_src0 = ro.vault.get_balance(_BG_SRC_ADDR)
+        bg_dst0 = ro.vault.get_balance(_BG_DST_ADDR)
         bg.start()
     try:
         _finalize_setup(shard, '@"ucc_conflict_map"!({})', timeouts)
@@ -599,8 +599,8 @@ def test_guarded_rmw_conflict_no_double_apply(user_shard, timeouts):
     bg = _background_load(producers)
     bg_src0 = bg_dst0 = 0
     if _BG_LOAD_ENABLED:
-        bg_src0 = ro.get_vault().get_balance(_BG_SRC_ADDR)
-        bg_dst0 = ro.get_vault().get_balance(_BG_DST_ADDR)
+        bg_src0 = ro.vault.get_balance(_BG_SRC_ADDR)
+        bg_dst0 = ro.vault.get_balance(_BG_DST_ADDR)
         bg.start()
     try:
         _finalize_setup(shard, '@"ucc_guarded_counter"!(100)', timeouts)
@@ -662,11 +662,11 @@ def test_mergeable_balance_concurrent_transfers_compose(user_shard, timeouts):
     bg = _background_load(producers)
     bg_src0 = bg_dst0 = 0
     if _BG_LOAD_ENABLED:
-        bg_src0 = ro.get_vault().get_balance(_BG_SRC_ADDR)
-        bg_dst0 = ro.get_vault().get_balance(_BG_DST_ADDR)
+        bg_src0 = ro.vault.get_balance(_BG_SRC_ADDR)
+        bg_dst0 = ro.vault.get_balance(_BG_DST_ADDR)
         bg.start()
     try:
-        before = ro.get_vault().get_balance(_MERGE_DEST_ADDR)
+        before = ro.vault.get_balance(_MERGE_DEST_ADDR)
         amounts = {"validator1": 10, "validator2": 100, "validator3": 1000}
 
         # Submit one transfer per source-node in tight succession so the three
@@ -675,9 +675,7 @@ def test_mergeable_balance_concurrent_transfers_compose(user_shard, timeouts):
         for name, key in _PRODUCER_KEYS.items():
             src_addr = key.get_public_key().get_vault_address()
             deploy_ids.append(
-                shard.node(name)
-                .get_vault()
-                .transfer(
+                shard.node(name).vault.transfer(
                     src_addr,
                     _MERGE_DEST_ADDR,
                     amounts[name],
@@ -734,37 +732,29 @@ def test_overdraft_cost_priority_keeps_higher_cost_transfer(user_shard, timeouts
     bg = _background_load(producers)
     bg_src0 = bg_dst0 = 0
     if _BG_LOAD_ENABLED:
-        bg_src0 = ro.get_vault().get_balance(_BG_SRC_ADDR)
-        bg_dst0 = ro.get_vault().get_balance(_BG_DST_ADDR)
+        bg_src0 = ro.vault.get_balance(_BG_SRC_ADDR)
+        bg_dst0 = ro.vault.get_balance(_BG_DST_ADDR)
         bg.start()
     try:
-        before = ro.get_vault().get_balance(_OVERDRAFT_DST_ADDR)
+        before = ro.vault.get_balance(_OVERDRAFT_DST_ADDR)
 
         # High-cost transfer on validator1, low-cost on validator2 — siblings the next
         # block multi-parent-merges. Both debit the same source; together they overdraw.
-        high_id = (
-            shard.node("validator1")
-            .get_vault()
-            .transfer(
-                _OVERDRAFT_SRC_ADDR,
-                _OVERDRAFT_DST_ADDR,
-                _OVERDRAFT_HIGH_AMOUNT,
-                _OVERDRAFT_SRC_KEY,
-                phlo_price=_OVERDRAFT_HIGH_PRICE,
-                phlo_limit=_PHLO_LIMIT,
-            )
+        high_id = shard.node("validator1").vault.transfer(
+            _OVERDRAFT_SRC_ADDR,
+            _OVERDRAFT_DST_ADDR,
+            _OVERDRAFT_HIGH_AMOUNT,
+            _OVERDRAFT_SRC_KEY,
+            phlo_price=_OVERDRAFT_HIGH_PRICE,
+            phlo_limit=_PHLO_LIMIT,
         )
-        low_id = (
-            shard.node("validator2")
-            .get_vault()
-            .transfer(
-                _OVERDRAFT_SRC_ADDR,
-                _OVERDRAFT_DST_ADDR,
-                _OVERDRAFT_LOW_AMOUNT,
-                _OVERDRAFT_SRC_KEY,
-                phlo_price=_OVERDRAFT_LOW_PRICE,
-                phlo_limit=_PHLO_LIMIT,
-            )
+        low_id = shard.node("validator2").vault.transfer(
+            _OVERDRAFT_SRC_ADDR,
+            _OVERDRAFT_DST_ADDR,
+            _OVERDRAFT_LOW_AMOUNT,
+            _OVERDRAFT_SRC_KEY,
+            phlo_price=_OVERDRAFT_LOW_PRICE,
+            phlo_limit=_PHLO_LIMIT,
         )
         for node, did in ((shard.node("validator1"), high_id), (shard.node("validator2"), low_id)):
             wait_for_deploy_included(node, did, timeouts.deploy_inclusion * 3)
@@ -851,8 +841,8 @@ def test_nested_map_concurrent_distinct_inner_keys(user_shard, timeouts):
     bg = _background_load(producers)
     bg_src0 = bg_dst0 = 0
     if _BG_LOAD_ENABLED:
-        bg_src0 = ro.get_vault().get_balance(_BG_SRC_ADDR)
-        bg_dst0 = ro.get_vault().get_balance(_BG_DST_ADDR)
+        bg_src0 = ro.vault.get_balance(_BG_SRC_ADDR)
+        bg_dst0 = ro.vault.get_balance(_BG_DST_ADDR)
         bg.start()
     try:
         _finalize_setup(shard, '@"ucc_nested"!({"bonds" : {}})', timeouts)
@@ -906,8 +896,8 @@ def test_concurrent_delete_and_set_same_key(user_shard, timeouts):
     bg = _background_load(producers)
     bg_src0 = bg_dst0 = 0
     if _BG_LOAD_ENABLED:
-        bg_src0 = ro.get_vault().get_balance(_BG_SRC_ADDR)
-        bg_dst0 = ro.get_vault().get_balance(_BG_DST_ADDR)
+        bg_src0 = ro.vault.get_balance(_BG_SRC_ADDR)
+        bg_dst0 = ro.vault.get_balance(_BG_DST_ADDR)
         bg.start()
     try:
         _finalize_setup(shard, '@"ucc_delset"!({"x" : 0, "y" : 0})', timeouts)
@@ -970,8 +960,8 @@ def test_high_fanout_distinct_keys_all_land(user_shard, timeouts):
     bg = _background_load(producers)
     bg_src0 = bg_dst0 = 0
     if _BG_LOAD_ENABLED:
-        bg_src0 = ro.get_vault().get_balance(_BG_SRC_ADDR)
-        bg_dst0 = ro.get_vault().get_balance(_BG_DST_ADDR)
+        bg_src0 = ro.vault.get_balance(_BG_SRC_ADDR)
+        bg_dst0 = ro.vault.get_balance(_BG_DST_ADDR)
         bg.start()
     try:
         _finalize_setup(shard, '@"ucc_fanout"!({})', timeouts)
@@ -1031,8 +1021,8 @@ def test_set_cell_concurrent_distinct_elements_union(user_shard, timeouts):
     bg = _background_load(producers)
     bg_src0 = bg_dst0 = 0
     if _BG_LOAD_ENABLED:
-        bg_src0 = ro.get_vault().get_balance(_BG_SRC_ADDR)
-        bg_dst0 = ro.get_vault().get_balance(_BG_DST_ADDR)
+        bg_src0 = ro.vault.get_balance(_BG_SRC_ADDR)
+        bg_dst0 = ro.vault.get_balance(_BG_DST_ADDR)
         bg.start()
     try:
         _finalize_setup(shard, '@"ucc_set"!(Set())', timeouts)
@@ -1091,8 +1081,8 @@ def test_scalar_value_conflict_resolves_deterministically(user_shard, timeouts):
     bg = _background_load(producers)
     bg_src0 = bg_dst0 = 0
     if _BG_LOAD_ENABLED:
-        bg_src0 = ro.get_vault().get_balance(_BG_SRC_ADDR)
-        bg_dst0 = ro.get_vault().get_balance(_BG_DST_ADDR)
+        bg_src0 = ro.vault.get_balance(_BG_SRC_ADDR)
+        bg_dst0 = ro.vault.get_balance(_BG_DST_ADDR)
         bg.start()
     # (type label, [(rholang literal, decoded value) per proposer]).
     type_cases = [

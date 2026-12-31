@@ -407,7 +407,7 @@ class _Run:
     def balance(self, address: str, report: dict) -> int:
         block_hash = report["finalizedState"]["blockHash"]
         wait_for_block_visible(self.observer, block_hash, timeout=self.timeouts.finalization * 3)
-        return self.observer.get_vault().get_balance(address, block_hash)
+        return self.observer.vault.get_balance(address, block_hash)
 
 
 def _flap(run: _Run, name: str, depth: Optional[float]) -> None:

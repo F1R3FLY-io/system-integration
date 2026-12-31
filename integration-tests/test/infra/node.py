@@ -203,24 +203,12 @@ class Node:
         self._vault_api = None
         self._pos_api = None
 
-    def get_vault(self, shard_id: str = "root") -> VaultAPI:
-        """Construct a VaultAPI with the given shard ID."""
-        return VaultAPI(self._external_client(), shard_id=shard_id)
-
     @property
     def vault(self) -> VaultAPI:
-        """Lazily construct a VaultAPI backed by this node's gRPC client.
-
-        Uses default shard_id='root'. For dynamic shard_id, use
-        ``get_vault(shard_id)`` instead.
-        """
+        """Lazily construct a VaultAPI backed by this node's gRPC client."""
         if self._vault_api is None:
             self._vault_api = VaultAPI(self._external_client())
         return self._vault_api
-
-    def get_pos(self, shard_id: str = "root") -> PosAPI:
-        """Construct a PosAPI with the given shard ID."""
-        return PosAPI(self._external_client(), shard_id=shard_id)
 
     @property
     def pos(self) -> PosAPI:
@@ -263,7 +251,6 @@ class Node:
         phlo_limit: int = DEFAULT_PHLO_LIMIT,
         phlo_price: int = DEFAULT_PHLO_PRICE,
         valid_after_block_no: Optional[int] = None,
-        shard_id: str = "root",
     ) -> str:
         """Deploy Rholang code. Returns the deploy ID (signature hex).
 
@@ -277,14 +264,12 @@ class Node:
                 phlo_price=phlo_price,
                 phlo_limit=phlo_limit,
                 valid_after_block_no=valid_after_block_no,
-                shard_id=shard_id,
             )
         return self._external_client().deploy_with_vabn_filled(
             key=private_key,
             term=rholang_code,
             phlo_price=phlo_price,
             phlo_limit=phlo_limit,
-            shard_id=shard_id,
         )
 
     def deploy_rho_file(
@@ -295,7 +280,6 @@ class Node:
         phlo_limit: int = DEFAULT_PHLO_LIMIT,
         phlo_price: int = DEFAULT_PHLO_PRICE,
         valid_after_block_no: Optional[int] = None,
-        shard_id: str = "root",
     ) -> str:
         """Deploy a .rho file with optional string substitutions.
 
@@ -325,7 +309,6 @@ class Node:
             phlo_limit=phlo_limit,
             phlo_price=phlo_price,
             valid_after_block_no=valid_after_block_no,
-            shard_id=shard_id,
         )
 
     def propose(self) -> str:
